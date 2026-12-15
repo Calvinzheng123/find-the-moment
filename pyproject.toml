@@ -11,6 +11,11 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     "numpy>=1.26,<3",
     "soundfile>=0.12,<1",
+    # 0.15 requires an encryption key. Match 0.14's generated RPC bindings.
+    "confidence-openfeature-provider==0.14.0",
+    "grpcio>=1.83.1,<2",
+    "protobuf>=7.35.1,<8",
+    "python-dotenv>=1.0,<2",
     "requests>=2.31,<3",
     "torch==2.8.0",
     "torchvision==0.23.0",

@@ -5,7 +5,7 @@ Use independent answer intervals to check retrieval. Generating labels from the 
 ## Run
 
 1. Import and process a recording.
-2. Select it in Library and chapters.
+2. Select it in Library.
 3. In Evaluation, load its saved labels or enter questions and answer intervals directly.
 4. Check the intervals against the original audio and mark reviewed rows.
 5. Select the recordings to evaluate in Search.
@@ -54,7 +54,7 @@ For 40s Explanation on the held-out split:
 | Hybrid | 3/3 → 1/3 | 0/6 |
 | Hybrid + reranker | 3/3 → 0/3 | 3/8 |
 
-To try a fitted cutoff, enter it under **Search → Passage length and confidence** while using the matching search settings. A rejected query shows **No confident match**. The cutoff uses BM25 for Keyword, cosine similarity for Semantic and Hybrid, or the reranker score for Hybrid + reranker. Leave it blank to see all ranked results. The scores are method-specific, and each split has just three absent examples. Calibrate on a comparable collection before using a cutoff for other recordings.
+To try a fitted cutoff, enter it under **Search → Search and playback settings** while using the matching search settings. A rejected query shows **No confident match**. The cutoff uses BM25 for Keyword, cosine similarity for Semantic and Hybrid, or the reranker score for Hybrid + reranker. Leave it blank to see all ranked results. The scores are method-specific, and each split has just three absent examples. Calibrate on a comparable collection before using a cutoff for other recordings.
 
 ## Metrics
 
