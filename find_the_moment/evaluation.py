@@ -9,6 +9,21 @@ import statistics
 import time
 from pathlib import Path
 
+from .core import (
+    PASSAGE_SECONDS,
+    SEARCH_METHODS,
+    SHORT_PASSAGE_SECONDS,
+    evidence_score,
+    passes_cutoff,
+)
+
+BENCHMARK_VARIANTS = (
+    (PASSAGE_SECONDS, "Explanation"),
+    (SHORT_PASSAGE_SECONDS, "Explanation"),
+    (SHORT_PASSAGE_SECONDS, "Setup and conclusion"),
+)
+BENCHMARK_PADDING = 3
+
 
 def overlap(start, end, a, b):
     return max(0, min(end, b) - max(start, a))
@@ -35,102 +50,196 @@ def validate_cases(data, store):
     return data
 
 
-def score_hits(hits, case):
-    if not case.get("present", True):
-        # No calibrated absence detector exists. Report returned candidates, not "accuracy".
-        return {
-            "hit1": None,
-            "hit3": None,
-            "mrr3": None,
-            "context_coverage": None,
-            "returned_for_absent_query": len(hits),
-        }
+def temporal_hit(passage, case):
+    if passage["recording_id"] != case["recording_id"]:
+        return False
     a, b = float(case["expected_start"]), float(case["expected_end"])
-    rid = case["recording_id"]
-
-    # Hit if intersection covers >=25% of the shorter interval; short near-misses excluded.
-    def correct(p):
-        if p["recording_id"] != rid:
-            return False
-        intersection = overlap(p["start"], p["end"], a, b)
-        return intersection / max(0.001, min(p["end"] - p["start"], b - a)) >= 0.25
-
-    ranks = [i + 1 for i, p in enumerate(hits[:3]) if correct(p)]
-    coverage = 0
-    if hits and hits[0]["recording_id"] == rid:
-        coverage = overlap(hits[0]["play_start"], hits[0]["play_end"], a, b) / (b - a)
-    return {
-        "hit1": int(bool(hits and correct(hits[0]))),
-        "hit3": int(bool(ranks)),
-        "mrr3": 1 / min(ranks) if ranks else 0,
-        "context_coverage": coverage,
-        "returned_for_absent_query": None,
-    }
+    start, end = passage["start"], passage["end"]
+    return overlap(start, end, a, b) >= 0.25 * min(end - start, b - a) if end > start else False
 
 
-def run_evaluation(engine, cases, scope, methods, progress=lambda *a, **k: None):
-    cases = validate_cases(cases, engine.store)
-    records = []
-    if not scope:
-        raise ValueError("Select the recordings to evaluate in the Search tab.")
-    if any(c["recording_id"] not in scope for c in cases):
-        raise ValueError("Every labeled recording must be included in the selected search scope.")
-    total = len(cases) * len(methods)
-    for method in methods:
-        # Warm embedding/reranker weights once; timing then measures warm queries.
-        engine.search(cases[0]["query"], scope, "Spoken content", method, count=3)
-        for c in cases:
-            hits, seconds, warnings = engine.search(
-                c["query"], scope, "Spoken content", method, count=3, strategy="Explanation"
-            )
-            scores = score_hits(hits, c)
-            records.append(
-                dict(
-                    query=c["query"],
-                    recording_id=c["recording_id"],
-                    method=method,
-                    search_seconds=seconds,
-                    **scores,
-                    warnings="; ".join(warnings),
-                    returned=json.dumps(
-                        [
-                            {
-                                "recording_id": p["recording_id"],
-                                "start": p["start"],
-                                "end": p["end"],
-                                "play_start": p["play_start"],
-                                "play_end": p["play_end"],
-                            }
-                            for p in hits
-                        ]
-                    ),
-                )
-            )
-            progress(len(records) / total, desc=f"Evaluating {len(records)}/{total} queries…")
-    summaries = []
-    for method in methods:
-        rows = [r for r in records if r["method"] == method]
-        positive = [r for r in rows if r["hit1"] is not None]
-        absent = [r for r in rows if r["hit1"] is None]
-        summaries.append(
-            {
-                "method": method,
-                "positive_queries": len(positive),
-                "absent_queries": len(absent),
-                "hit1": statistics.mean(r["hit1"] for r in positive) if positive else None,
-                "hit3": statistics.mean(r["hit3"] for r in positive) if positive else None,
-                "mrr3": statistics.mean(r["mrr3"] for r in positive) if positive else None,
-                "mean_context_coverage": statistics.mean(r["context_coverage"] for r in positive)
-                if positive
-                else None,
-                "median_search_seconds": statistics.median(r["search_seconds"] for r in rows),
-                "absent_queries_returning_candidates": sum(
-                    r["returned_for_absent_query"] > 0 for r in absent
-                ),
-            }
+def score_hits(hits, case, shortlist=None):
+    first = hits[0] if hits else None
+    clip_seconds = first["play_end"] - first["play_start"] if first else None
+    if not case.get("present", True):
+        return dict(
+            candidate_hit20=None,
+            hit1=None,
+            hit3=None,
+            mrr3=None,
+            context_coverage=None,
+            first_clip_seconds=clip_seconds,
+            miss_stage=None,
+            returned_for_absent_query=len(hits),
         )
-    folder = engine.store.root / "evaluations"
-    folder.mkdir(exist_ok=True)
+    a, b = float(case["expected_start"]), float(case["expected_end"])
+    ranks = [i for i, p in enumerate(hits[:3], 1) if temporal_hit(p, case)]
+    candidate_hit20 = (
+        int(any(temporal_hit(p, case) for p in shortlist[:20])) if shortlist is not None else None
+    )
+    hit1 = int(1 in ranks)
+    coverage = 0.0
+    if first and first["recording_id"] == case["recording_id"]:
+        coverage = overlap(first["play_start"], first["play_end"], a, b) / (b - a)
+    if candidate_hit20 is None:
+        stage = None
+    elif not candidate_hit20:
+        stage = "retrieval"
+    elif not hit1:
+        stage = "ranking"
+    else:
+        stage = "playback" if coverage < 0.95 else "complete"
+    return dict(
+        candidate_hit20=candidate_hit20,
+        hit1=hit1,
+        hit3=int(bool(ranks)),
+        mrr3=1 / ranks[0] if ranks else 0,
+        context_coverage=coverage,
+        first_clip_seconds=clip_seconds,
+        miss_stage=stage,
+        returned_for_absent_query=None,
+    )
+
+
+def passage_record(passage):
+    fields = (
+        "recording_id",
+        "start",
+        "end",
+        "play_start",
+        "play_end",
+        "similarity",
+        "keyword_score",
+        "rerank_score",
+    )
+    return {field: passage[field] for field in fields if field in passage}
+
+
+def collect_queries(engine, cases, scope, methods, variants, split, progress):
+    records = []
+    total = len(cases) * len(methods) * len(variants)
+    for seconds, strategy in variants:
+        for method in methods:
+            settings = dict(
+                count=3, strategy=strategy, padding=BENCHMARK_PADDING, passage_seconds=seconds
+            )
+            # Warm the model and any alternate passage index before timing.
+            engine.search(cases[0]["query"], scope, "Spoken content", method, **settings)
+            for case in cases:
+                shortlist = []
+                hits, elapsed, warnings = engine.search(
+                    case["query"], scope, "Spoken content", method, shortlist=shortlist, **settings
+                )
+                if (
+                    split != "library"
+                    and "Reranker unavailable; returned hybrid retrieval results." in warnings
+                ):
+                    raise RuntimeError("Benchmark requires a working reranker for all queries.")
+                records.append(
+                    dict(
+                        split=split,
+                        case_id=case.get("id"),
+                        category=case.get("category"),
+                        query=case["query"],
+                        recording_id=case["recording_id"],
+                        present=case.get("present", True),
+                        expected_start=case.get("expected_start"),
+                        expected_end=case.get("expected_end"),
+                        method=method,
+                        passage_seconds=seconds,
+                        strategy=strategy,
+                        padding=BENCHMARK_PADDING,
+                        search_seconds=elapsed,
+                        top_score=evidence_score(hits[0] if hits else None, method),
+                        returned_count=len(hits),
+                        **score_hits(hits, case, shortlist),
+                        warnings="; ".join(warnings),
+                        shortlist=json.dumps([passage_record(p) for p in shortlist]),
+                        returned=json.dumps([passage_record(p) for p in hits]),
+                    )
+                )
+                progress(len(records) / total, desc=f"{split}: {len(records)}/{total} queries")
+    return records
+
+
+def accepts(row, cutoff):
+    return bool(row["returned_count"]) and (
+        cutoff is None or passes_cutoff(row["top_score"], cutoff)
+    )
+
+
+def absence_metrics(rows, cutoff):
+    absent = [row for row in rows if not row["present"]]
+    positive = [row for row in rows if row["present"]]
+    valid = [row for row in positive if row["hit1"]]
+    absent_shown = sum(accepts(row, cutoff) for row in absent)
+    valid_suppressed = sum(not accepts(row, cutoff) for row in valid)
+    return dict(
+        absent_shown=absent_shown,
+        absent_total=len(absent),
+        absent_shown_rate=absent_shown / len(absent) if absent else None,
+        present_suppressed=sum(
+            bool(row["returned_count"]) and not accepts(row, cutoff) for row in positive
+        ),
+        present_total=len(positive),
+        valid_suppressed=valid_suppressed,
+        valid_total=len(valid),
+        valid_suppressed_rate=valid_suppressed / len(valid) if valid else None,
+    )
+
+
+def tune_cutoff(dev_rows):
+    """Minimize equally weighted absent-match and valid-first-hit suppression rates."""
+    observed = sorted({r["top_score"] for r in dev_rows if r["top_score"] is not None})
+    baseline = absence_metrics(dev_rows, None)
+    if not observed or not baseline["absent_total"] or not baseline["valid_total"]:
+        return None
+    absent_total, valid_total = baseline["absent_total"], baseline["valid_total"]
+
+    def objective(cutoff):
+        m = absence_metrics(dev_rows, cutoff)
+        # Integer-weighted equivalent of the sum of the two rates.
+        errors = m["absent_shown"] * valid_total + m["valid_suppressed"] * absent_total
+        return errors, m["valid_suppressed"], cutoff is not None
+
+    return min([None, *observed, math.nextafter(observed[-1], math.inf)], key=objective)
+
+
+def mean_field(rows, field):
+    return statistics.mean(row[field] for row in rows) if rows else None
+
+
+def summarize(rows, cutoff):
+    positive = [r for r in rows if r["present"]]
+    with_clips = [r for r in positive if r["first_clip_seconds"] is not None]
+    absent_shown = sum(bool(r["returned_count"]) for r in rows if not r["present"])
+    return dict(
+        **{
+            key: rows[0][key]
+            for key in ("split", "method", "passage_seconds", "strategy", "padding")
+        },
+        positive_queries=len(positive),
+        absent_queries=len(rows) - len(positive),
+        candidate_hit20=mean_field(positive, "candidate_hit20"),
+        hit1=mean_field(positive, "hit1"),
+        hit3=mean_field(positive, "hit3"),
+        mrr3=mean_field(positive, "mrr3"),
+        mean_context_coverage=mean_field(positive, "context_coverage"),
+        mean_first_clip_seconds=mean_field(with_clips, "first_clip_seconds"),
+        positive_queries_with_clips=len(with_clips),
+        median_search_seconds=statistics.median(r["search_seconds"] for r in rows),
+        miss_stages={
+            stage: sum(r["miss_stage"] == stage for r in positive)
+            for stage in ("retrieval", "ranking", "playback", "complete")
+        },
+        absent_queries_returning_candidates=absent_shown,
+        cutoff=cutoff,
+        absence=absence_metrics(rows, cutoff),
+    )
+
+
+def write_report(folder, records, summaries, **metadata):
+    folder.mkdir(parents=True, exist_ok=True)
     stamp = str(time.time_ns())
     csv_path = folder / f"results-{stamp}.csv"
     json_path = folder / f"summary-{stamp}.json"
@@ -140,20 +249,114 @@ def run_evaluation(engine, cases, scope, methods, progress=lambda *a, **k: None)
         writer.writerows(records)
     json_path.write_text(
         json.dumps(
-            {
-                "summaries": summaries,
-                "label_sources": sorted(set(str(c.get("source", "unspecified")) for c in cases)),
-                "reviewed_labels": sum(bool(c.get("reviewed", False)) for c in cases),
-                "total_labels": len(cases),
-                "criterion": "Temporal overlap covers at least 25% of the shorter target/matched interval. "
-                "Context coverage is target fraction covered by first playback clip. "
-                "Warm queries only; excludes initial model load, ingestion and transcription. "
-                "Absence cases report returned candidates, not calibrated absence accuracy.",
-            },
+            dict(
+                summaries=summaries,
+                temporal_hit_rule="Overlap covers at least 25% of the shorter target or match.",
+                playback_miss_rule="First result is a temporal hit but covers under 95% of the answer.",
+                timing="Warm search, excluding ingestion, model loading, and clip rendering.",
+                **metadata,
+            ),
             indent=2,
         )
+        + "\n",
+        encoding="utf-8",
     )
     return summaries, str(csv_path), str(json_path)
+
+
+def validate_scope(engine, cases, scope, methods):
+    if not scope or any(c["recording_id"] not in scope for c in cases):
+        raise ValueError("Include every labeled recording in the selected search scope.")
+    if not methods or any(method not in SEARCH_METHODS for method in methods):
+        raise ValueError("Choose at least one valid evaluation method.")
+    if any(not engine.store.get(r)["active_index"] for r in scope):
+        raise ValueError("Process every selected recording before evaluating.")
+    validate_cases(cases, engine.store)
+
+
+def report_metadata(cases):
+    return dict(
+        label_sources=sorted({str(c.get("source", "unspecified")) for c in cases}),
+        reviewed_labels=sum(bool(c.get("reviewed", False)) for c in cases),
+        total_labels=len(cases),
+    )
+
+
+def run_evaluation(engine, cases, scope, methods, progress=lambda *a, **k: None):
+    validate_scope(engine, cases, scope, methods)
+    records = collect_queries(
+        engine, cases, scope, methods, BENCHMARK_VARIANTS[:1], "library", progress
+    )
+    summaries = [
+        summarize([r for r in records if r["method"] == method], None) for method in methods
+    ]
+    return write_report(
+        engine.store.root / "evaluations", records, summaries, **report_metadata(cases)
+    )
+
+
+def run_benchmark(engine, cases, scopes, folder, progress=lambda *a, **k: None, *, metadata=None):
+    """Freeze per-configuration development cutoffs before searching held-out recordings."""
+    if set(scopes) != {"development", "test"} or set(scopes["development"]) & set(scopes["test"]):
+        raise ValueError("Development and test require disjoint sets of recordings.")
+    if any(len(scope) < 2 or len(set(scope)) != len(scope) for scope in scopes.values()):
+        raise ValueError("Each split needs at least two distinct recordings.")
+    benchmark_recordings = set(scopes["development"]) | set(scopes["test"])
+    if any(c["recording_id"] not in benchmark_recordings for c in cases):
+        raise ValueError("Every case must belong to a benchmark recording.")
+    split_cases = {
+        split: [c for c in cases if c["recording_id"] in scope] for split, scope in scopes.items()
+    }
+    for split, scope in scopes.items():
+        validate_scope(engine, split_cases[split], scope, SEARCH_METHODS)
+        if {c["recording_id"] for c in split_cases[split]} != set(scope):
+            raise ValueError("Each benchmark recording needs labeled queries.")
+        if {c.get("present", True) for c in split_cases[split]} != {False, True}:
+            raise ValueError("Each split needs both positive and absent queries.")
+
+    def groups(rows):
+        return {
+            (method, seconds, strategy): [
+                r
+                for r in rows
+                if (r["method"], r["passage_seconds"], r["strategy"]) == (method, seconds, strategy)
+            ]
+            for seconds, strategy in BENCHMARK_VARIANTS
+            for method in SEARCH_METHODS
+        }
+
+    def collect(split):
+        return collect_queries(
+            engine,
+            split_cases[split],
+            scopes[split],
+            SEARCH_METHODS,
+            BENCHMARK_VARIANTS,
+            split,
+            progress,
+        )
+
+    dev = collect("development")
+    cutoffs = {key: tune_cutoff(rows) for key, rows in groups(dev).items()}
+    test = collect("test")
+    summaries = []
+    for split_records in (dev, test):
+        for key, rows in groups(split_records).items():
+            cutoff = cutoffs[key]
+            summaries.append(summarize(rows, cutoff))
+            for row in rows:
+                row["cutoff"] = cutoff
+                row["match_shown"] = accepts(row, cutoff)
+    return write_report(
+        Path(folder),
+        dev + test,
+        summaries,
+        **(metadata or {}),
+        scopes=scopes,
+        cutoff_objective="Minimize development absent-match rate plus valid-first-hit suppression rate. "
+        "Ties favor keeping valid answers and disabling the gate.",
+        **report_metadata(cases),
+    )
 
 
 def run_saved_evaluation(engine, scope, methods, progress=lambda *a, **k: None, force=False):
@@ -171,7 +374,7 @@ def run_saved_evaluation(engine, scope, methods, progress=lambda *a, **k: None, 
     if unprocessed:
         raise ValueError("Process every selected recording before evaluating.")
     fingerprint = {
-        "cache_version": 1,
+        "cache_version": 2,
         "scope": sorted(scope),
         "methods": methods,
         "cases": cases,

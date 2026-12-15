@@ -6,7 +6,7 @@ The app keeps a recording library so transcripts and indexes can be reused. It c
 
 ## Run locally
 
-Requires Python 3.11–3.13 and FFmpeg. On macOS:
+Requires Python 3.11–3.13 and FFmpeg (including FFprobe). On macOS:
 
 ```bash
 brew install ffmpeg
@@ -20,6 +20,12 @@ Open the local URL printed in the terminal. Model weights download on first use.
 
 The current implementation uses CUDA for embeddings when available. Transcription, reranking, and title generation run on CPU. Apple GPU acceleration is not configured.
 
+## Play a search result
+
+Select your recordings in **Search** and submit a query. Press play on the first result or choose another under **Result to play**. The **Playback** tab shows the same result with its transcript and timeline.
+
+Each result shows **Match**, the interval that ranked for your query, and **Clip**, the interval the player uses after applying your playback strategy and extra context. New video uploads and direct video imports retain their original footage so FFmpeg can cut that interval into an MP4. Audio recordings, YouTube URL imports that save audio, and older library entries play the same interval as an audio clip. To get video clips from an older entry, import the original video file.
+
 ## Features
 
 - Search one recording or a collection, using speech, sounds, or both.
@@ -28,7 +34,7 @@ The current implementation uses CUDA for embeddings when available. Transcriptio
 - Play a short match, a wider explanation, or a full topic section.
 - Navigate with a timeline and synchronized transcript.
 - Save bookmarks and export or restore the recording library.
-- Compare retrieval methods using saved answer labels and cached reports.
+- Compare retrieval methods, playback coverage, and confidence cutoffs on a [four-recording benchmark](docs/evaluation.md#cross-recording-benchmark).
 
 ## Development
 

@@ -7,11 +7,16 @@ from pathlib import Path
 
 import numpy as np
 
-from find_the_moment.core import (
-    context_range,
-)
+from find_the_moment.core import SHORT_PASSAGE_SECONDS, context_range
 from find_the_moment.engine import Engine
-from find_the_moment.evaluation import run_evaluation, run_saved_evaluation, score_hits
+from find_the_moment.evaluation import (
+    absence_metrics,
+    run_benchmark,
+    run_evaluation,
+    run_saved_evaluation,
+    score_hits,
+    tune_cutoff,
+)
 from find_the_moment.storage import Store
 from find_the_moment.ui_assets import timeline_html, transcript_html
 
@@ -122,6 +127,35 @@ class Workflows(unittest.TestCase):
         self.assertEqual(rid, self.ids[0])
         self.assertFalse(folder.exists())
 
+    def test_videos_with_the_same_audio_keep_their_own_footage(self):
+        ids = []
+        for i in range(2):
+            folder = self.root / f"video{i}"
+            folder.mkdir()
+            wav = folder / "recording.wav"
+            wav.write_bytes(b"waveform\x00")
+            video = folder / "original.mp4"
+            video.write_bytes(bytes([i]))
+            rid, reused = self.store.ingest(
+                {
+                    "directory": str(folder),
+                    "wav": str(wav),
+                    "video": str(video),
+                    "title": "Video",
+                    "duration": 200,
+                }
+            )
+            self.assertFalse(reused)
+            ids.append(rid)
+        self.assertEqual(len(set([*ids, self.ids[0]])), 3)
+        self.assertIsNone(self.store.get(self.ids[0])["video"])
+        backup = Path(self.store.backup())
+        self.addCleanup(backup.unlink, missing_ok=True)
+        restored = Store(self.root / "restored")
+        restored.restore(backup)
+        for i, rid in enumerate(ids):
+            self.assertEqual(Path(restored.get(rid)["video"]).read_bytes(), bytes([i]))
+
     def test_cross_recording_reranking(self):
         hits, seconds, warnings = self.engine.search("worked example dropout", self.ids, count=3)
         self.assertEqual(hits[0]["recording_id"], self.ids[0])
@@ -134,6 +168,47 @@ class Workflows(unittest.TestCase):
         self.assertTrue(hits)
         self.assertTrue(all(p["recording_id"] == self.ids[1] for p in hits))
         self.assertEqual(self.engine.search("absent-term", self.ids, method="Keyword")[0], [])
+
+    def test_shortlist_is_captured_before_reranking_and_cutoff(self):
+        shortlist = []
+        hits, _, warnings = self.engine.search(
+            "dropout example", self.ids, shortlist=shortlist, cutoff=11
+        )
+        self.assertFalse(hits)
+        self.assertIn("No confident match.", warnings)
+        self.assertTrue(shortlist)
+        self.assertTrue(all("rerank_score" not in p for p in shortlist))
+        hits, _, _ = self.engine.search("dropout example", self.ids, cutoff=10)
+        self.assertEqual(hits[0]["rerank_score"], 10)
+
+    def test_short_passages_reuse_vectors_until_transcript_changes(self):
+        rid = self.ids[0]
+        settings = dict(method="Keyword", passage_seconds=SHORT_PASSAGE_SECONDS, padding=0)
+        standard = self.engine.search("dropout", [rid], method="Keyword")[0][0]
+        short = self.engine.search("dropout", [rid], **settings)[0][0]
+        self.assertLess(short["end"] - short["start"], standard["end"] - standard["start"])
+        self.assertIn(short["end"], {s["end"] for s in self.segments})
+        reopened = Engine(Store(self.store.root), FakeModels())
+        reopened.models.encode = lambda *a, **k: self.fail("saved short vectors should be reused")
+        self.assertEqual(reopened.search("dropout", [rid], **settings)[0][0], short)
+        self.engine.correct_transcript(
+            rid, [[0, 10, "A new topic about zirconium."]], False, lambda *a, **k: None
+        )
+        self.assertFalse(self.engine.search("dropout", [rid], **settings)[0])
+        self.assertTrue(self.engine.search("zirconium", [rid], **settings)[0])
+
+    def test_context_expands_to_setup_and_conclusion(self):
+        segments = [
+            dict(start=0, end=5, text="The previous topic ends."),
+            dict(start=10, end=15, text="Suppose we have two numbers."),
+            dict(start=15, end=20, text="Add them together."),
+            dict(start=20, end=24, text="Therefore the sum is three."),
+            dict(start=24, end=28, text="Here is a different topic."),
+        ]
+        self.assertEqual(
+            context_range(segments[2], segments, [], 28, "Setup and conclusion", 0),
+            (10, 24),
+        )
 
     def test_reranker_fallback_is_visible(self):
         self.engine.models.rerank = lambda *args: (_ for _ in ()).throw(RuntimeError("offline"))
@@ -223,9 +298,16 @@ class Workflows(unittest.TestCase):
             "play_start": 90,
             "play_end": 140,
         }
-        scores = score_hits([hit], case)
+        scores = score_hits([hit], case, [hit])
         self.assertEqual(scores["hit1"], 1)
         self.assertEqual(scores["context_coverage"], 1)
+        self.assertEqual(scores["candidate_hit20"], 1)
+        self.assertEqual(scores["miss_stage"], "complete")
+        wrong = dict(hit, recording_id=self.ids[1])
+        self.assertEqual(score_hits([wrong], case, [wrong])["miss_stage"], "retrieval")
+        self.assertEqual(score_hits([wrong, hit], case, [hit, wrong])["miss_stage"], "ranking")
+        incomplete = dict(hit, play_end=108)
+        self.assertEqual(score_hits([incomplete], case, [hit])["miss_stage"], "playback")
         self.assertIsNone(score_hits([hit], dict(case, present=False))["hit1"])
         cases = [
             dict(case, query="dropout example", present=True),
@@ -239,6 +321,27 @@ class Workflows(unittest.TestCase):
         self.assertTrue(Path(json_file).is_file())
         self.assertEqual(summaries[0]["positive_queries"], 1)
         self.assertEqual(summaries[0]["absent_queries"], 1)
+
+    def test_cutoff_tuned_on_development_reports_held_out_tradeoff(self):
+        def row(score, present):
+            return dict(present=present, hit1=int(present), returned_count=1, top_score=score)
+
+        dev = [row(9, True), row(7, True), row(6, False), row(2, False)]
+        cutoff = tune_cutoff(dev)
+        self.assertEqual(cutoff, 7)
+        test = absence_metrics([row(5, True), row(8, False)], cutoff)
+        self.assertEqual(test["absent_shown_rate"], 1)
+        self.assertEqual(test["valid_suppressed_rate"], 1)
+        self.assertIsNone(tune_cutoff([row(4, True), row(8, False)]))
+
+    def test_benchmark_rejects_overlapping_recording_splits(self):
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            run_benchmark(
+                self.engine,
+                [],
+                {"development": self.ids, "test": self.ids},
+                self.root / "reports",
+            )
 
     def test_saved_evaluation_cache_and_invalidation(self):
         rid = self.ids[0]

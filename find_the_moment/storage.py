@@ -56,41 +56,56 @@ class Store:
             raise ValueError("Recording not found. Refresh the library.")
         result = dict(row)
         result["timings"] = json.loads(result["timings"])
-        result["wav"] = str(Path(result["directory"]) / "recording.wav")
+        directory = Path(result["directory"])
+        result["wav"] = str(directory / "recording.wav")
         if not Path(result["wav"]).is_file():
             raise ValueError("Saved audio is missing. Import the recording again.")
+        video = directory / "source.video"
+        result["video"] = str(video) if video.is_file() else None
         return result
 
     def ingest(self, prepared):
-        digest = hashlib.sha256()
-        with open(prepared["wav"], "rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(block)
-        recording_id = digest.hexdigest()[:24]
-        with self.connect() as db:
-            exists = db.execute("SELECT id FROM recordings WHERE id=?", (recording_id,)).fetchone()
-        if exists:
+        video = prepared.get("video")
+        try:
+            with open(video or prepared["wav"], "rb") as source:
+                digest = hashlib.file_digest(source, "sha256")
+            if video:
+                # Two videos with identical audio can show different footage.
+                digest.update(b"video")
+            recording_id = digest.hexdigest()[:24]
+            destination = self.root / recording_id
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM recordings WHERE id=?", (recording_id,)).fetchone():
+                    return recording_id, True
+                destination.mkdir(exist_ok=True)
+                try:
+                    shutil.move(prepared["wav"], destination / "recording.wav")
+                    if video:
+                        if Path(video).is_relative_to(prepared["directory"]):
+                            shutil.move(video, destination / "source.video")
+                        else:
+                            shutil.copyfile(video, destination / "source.video")
+                    db.execute(
+                        "INSERT INTO recordings VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            recording_id,
+                            prepared["title"],
+                            str(destination),
+                            prepared["duration"],
+                            prepared.get("video_id"),
+                            None,
+                            "{}",
+                            time.time(),
+                        ),
+                    )
+                    db.commit()
+                except Exception:
+                    shutil.rmtree(destination, ignore_errors=True)
+                    raise
+            return recording_id, False
+        finally:
             shutil.rmtree(prepared["directory"], ignore_errors=True)
-            return recording_id, True
-        destination = self.root / recording_id
-        destination.mkdir(exist_ok=True)
-        shutil.move(prepared["wav"], destination / "recording.wav")
-        shutil.rmtree(prepared["directory"], ignore_errors=True)
-        with self.connect() as db:
-            db.execute(
-                "INSERT INTO recordings VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    recording_id,
-                    prepared["title"],
-                    str(destination),
-                    prepared["duration"],
-                    prepared.get("video_id"),
-                    None,
-                    "{}",
-                    time.time(),
-                ),
-            )
-        return recording_id, False
 
     def save_index(self, recording_id, segments, passages, chapters, vectors, timings=None):
         recording = self.get(recording_id)
@@ -142,6 +157,24 @@ class Store:
         self.save_index(
             recording_id, index["segments"], index["passages"], chapters, index["vectors"]
         )
+
+    def load_passage_variant(self, index, seconds):
+        path = Path(index["recording"]["active_index"]) / f"passages-{seconds}.npz"
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as data:
+                return json.loads(data["passages"].item()), data["vectors"]
+        return None
+
+    def save_passage_variant(self, index, seconds, passages, vectors):
+        path = Path(index["recording"]["active_index"]) / f"passages-{seconds}.npz"
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                np.savez(output, passages=json.dumps(passages), vectors=vectors)
+                output.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def save_sounds(self, recording_id, seconds, spans, vectors):
         recording = self.get(recording_id)
@@ -260,7 +293,7 @@ class Store:
                 )
 
     def backup(self):
-        """Portable consistent snapshot, including audio and index generations."""
+        """Portable consistent snapshot, including media and index generations."""
         target = Path(tempfile.gettempdir()) / f"moment-library-{uuid.uuid4().hex}.zip"
         with tempfile.TemporaryDirectory() as folder:
             database = Path(folder) / "catalog.sqlite3"

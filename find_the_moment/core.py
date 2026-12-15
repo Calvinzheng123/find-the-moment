@@ -17,6 +17,10 @@ LABELS = [
     "Conclusion",
 ]
 
+PASSAGE_SECONDS = 40
+SHORT_PASSAGE_SECONDS = 15
+SEARCH_METHODS = ("Keyword", "Semantic", "Hybrid", "Hybrid + reranker")
+
 
 def validate_segments(rows, duration):
     segments = []
@@ -37,7 +41,7 @@ def validate_segments(rows, duration):
     return segments
 
 
-def group_segments(segments, seconds=40, overlap=True):
+def group_segments(segments, seconds=PASSAGE_SECONDS, overlap=True):
     passages = []
     i = 0
     while i < len(segments):
@@ -203,6 +207,50 @@ def diverse(items, count):
     return selected
 
 
+def evidence_score(hit, method):
+    """Use the first result's method-specific score as evidence for returning a match."""
+    if hit is None:
+        return None
+    field = {"Keyword": "keyword_score", "Hybrid + reranker": "rerank_score"}.get(
+        method, "similarity"
+    )
+    return hit.get(field)
+
+
+def passes_cutoff(score, cutoff):
+    return score is not None and score >= cutoff
+
+
+def setup_conclusion_range(hit, segments):
+    """Expand a transcript-aligned match to nearby setup and conclusion cues."""
+    start, end = hit["start"], hit["end"]
+    before = [s for s in segments if start - 35 <= s["start"] < start]
+    after = [s for s in segments if end < s["end"] <= end + 45 and s["start"] >= end - 0.05]
+    setup = re.compile(
+        r"\b(for example|let.s|suppose|imagine|consider|to understand|the question is)\b", re.I
+    )
+    cue = next((s for s in reversed(before) if setup.search(s["text"])), None)
+    for segment in reversed(before[-2:] if cue is None else before):
+        if start - segment["end"] > 4:
+            break
+        start = segment["start"]
+        if segment is cue:
+            break
+    for i, segment in enumerate(after):
+        if segment["start"] - end > 4 or re.match(
+            r"\s*(moving on|next topic|another example|separately)\b", segment["text"], re.I
+        ):
+            break
+        end = segment["end"]
+        if re.search(
+            r"\b(therefore|in summary|as a result|so we get|this gives|the point is)\b",
+            segment["text"],
+            re.I,
+        ) or (i >= 2 and re.search(r"[.!?][\"']?\s*$", segment["text"])):
+            break
+    return start, end
+
+
 def context_range(
     hit, segments, chapters, duration, strategy="Explanation", padding=3, max_seconds=240
 ):
@@ -210,6 +258,11 @@ def context_range(
     chapter = chapter_for(start, end, chapters)
     if strategy == "Topic section" and chapter:
         start, end = min(start, chapter["start"]), max(end, chapter["end"])
+    elif strategy == "Setup and conclusion":
+        start, end = setup_conclusion_range(hit, segments)
+        if chapter:
+            start = max(min(chapter["start"], hit["start"]), start)
+            end = min(max(chapter["end"], hit["end"]), end)
     elif strategy == "Explanation" and segments:
         # Prefer sentence endpoints and introductory/example transitions around the hit.
         left = max(0, hit["start"] - 75)

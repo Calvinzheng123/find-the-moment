@@ -18,17 +18,21 @@ JS = """() => {
   window.__momentSync=true;
   let lastActive=null;
   const bound=new WeakSet();
+  const clipPlayers='#clip-player audio, #clip-video video';
+  const syncedPlayers='#recording-player audio, '+clipPlayers;
+  const players=syncedPlayers+', #result-video video, #result-audio audio';
   function attach(){
-    document.querySelectorAll('#recording-player audio, #clip-player audio').forEach(audio=>{
-      if(bound.has(audio))return;bound.add(audio);
-      audio.addEventListener('play',()=>{
-        document.querySelectorAll('#recording-player audio, #clip-player audio').forEach(other=>{
-          if(other!==audio)other.pause();
+    document.querySelectorAll(players).forEach(player=>{
+      if(bound.has(player))return;bound.add(player);
+      player.addEventListener('play',()=>{
+        document.querySelectorAll(players).forEach(other=>{
+          if(other!==player)other.pause();
         });
       });
-      audio.addEventListener('timeupdate',()=>{
-        const offset=audio.closest('#clip-player') ? Number(document.querySelector('#playback-offset')?.dataset.offset||0) : 0;
-        const seconds=audio.currentTime+offset;
+      if(!player.matches(syncedPlayers))return;
+      player.addEventListener('timeupdate',()=>{
+        const offset=player.matches(clipPlayers) ? Number(document.querySelector('#playback-offset')?.dataset.offset||0) : 0;
+        const seconds=player.currentTime+offset;
         let active=null;
         document.querySelectorAll('.transcript-row').forEach(row=>{
           const yes=seconds>=Number(row.dataset.start)&&seconds<Number(row.dataset.end);

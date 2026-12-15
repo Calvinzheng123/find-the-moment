@@ -1,0 +1,314 @@
+{
+  "recordings": [
+    {
+      "key": "lecture-01",
+      "title": "Introduction to Deep Learning",
+      "split": "development",
+      "filename": "mit6_7960f24_lec01_360p_16_9.mp4",
+      "duration_seconds": 480,
+      "sha256": "17c0b4398e269ee942c6aa1f322f0a2945386eae7f160f05e35cc7fb19376357",
+      "media_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec01_360p_16_9.mp4",
+      "source": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/mit6_7960f24_lec01_mp4/",
+      "captions_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec01_captions.vtt"
+    },
+    {
+      "key": "lecture-02",
+      "title": "How to Train a Neural Net",
+      "split": "development",
+      "filename": "mit6_7960f24_lec02_360p_16_9.mp4",
+      "duration_seconds": 480,
+      "sha256": "4a81ce622f12a4908a173d58d02693c8363ad4d6aa4c1218addb900bb096bf49",
+      "media_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec02_360p_16_9.mp4",
+      "source": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/mit6_7960f24_lec02_mp4/",
+      "captions_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec02_captions.vtt"
+    },
+    {
+      "key": "lecture-03",
+      "title": "Approximation Theory",
+      "split": "test",
+      "filename": "mit6_7960f24_lec03_360p_16_9.mp4",
+      "duration_seconds": 480,
+      "sha256": "9ec0a47e91277bd0bf4d27d48cc6126434fd67c5147c56976492a48237aae810",
+      "media_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec03_360p_16_9.mp4",
+      "source": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/mit6_7960f24_lec03_mp4/",
+      "captions_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec03_captions.vtt"
+    },
+    {
+      "key": "lecture-04",
+      "title": "Architectures: Grids",
+      "split": "test",
+      "filename": "mit6_7960f24_lec04_360p_16_9.mp4",
+      "duration_seconds": 480,
+      "sha256": "b29022573a06b3edfc75339e8e52dcab1906a0820902bb257223d64618f73329",
+      "media_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec04_360p_16_9.mp4",
+      "source": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/mit6_7960f24_lec04_mp4/",
+      "captions_url": "https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/mit6_7960f24_lec04_captions.vtt"
+    }
+  ],
+  "cases": [
+    {
+      "id": "L01-01",
+      "recording": "lecture-01",
+      "category": "exact phrase",
+      "query": "Find the phrase 'stacks of linear transformations interleaved with pointwise non-linearities'. What architecture is being defined?",
+      "present": true,
+      "answer": "A neural network stacks linear transformations with pointwise nonlinearities between them.",
+      "expected_start": 77.01,
+      "expected_end": 95.57,
+      "reviewed": true
+    },
+    {
+      "id": "L01-02",
+      "recording": "lecture-01",
+      "category": "paraphrase",
+      "query": "What two technical ideas does the instructor put together to define deep learning?",
+      "present": true,
+      "answer": "Neural network architectures and differentiable programming, which tunes parameterized programs through gradient-based optimization.",
+      "expected_start": 74.57,
+      "expected_end": 128.392,
+      "reviewed": true
+    },
+    {
+      "id": "L01-03",
+      "recording": "lecture-01",
+      "category": "paraphrase",
+      "query": "How much of the course grade is homework versus the research project?",
+      "present": true,
+      "answer": "Problem sets account for 65% and the final research project accounts for 35%.",
+      "expected_start": 171.15,
+      "expected_end": 190.058,
+      "reviewed": true
+    },
+    {
+      "id": "L01-04",
+      "recording": "lecture-01",
+      "category": "request for example",
+      "query": "Give an example of a final-project plan the instructor discourages because of limited computing resources.",
+      "present": true,
+      "answer": "Do not plan to reach state of the art by running a large architecture on huge datasets when the course cannot provide that compute.",
+      "expected_start": 265.85,
+      "expected_end": 290.03,
+      "reviewed": true
+    },
+    {
+      "id": "L01-05",
+      "recording": "lecture-01",
+      "category": "paraphrase",
+      "query": "Does project novelty have to come from theory, or can the contribution be applied?",
+      "present": true,
+      "answer": "The project should be innovative, with scope for either an applied contribution or a theoretical one.",
+      "expected_start": 318.87,
+      "expected_end": 344.25,
+      "reviewed": true
+    },
+    {
+      "id": "L01-06",
+      "recording": "lecture-01",
+      "category": "absent topic",
+      "query": "What is the late-penalty formula for handing in a problem set after the deadline?",
+      "present": false,
+      "answer": "The excerpt covers grading and assignment length without specifying a late-penalty formula.",
+      "reviewed": true
+    },
+    {
+      "id": "L01-07",
+      "recording": "lecture-01",
+      "category": "absent topic",
+      "query": "What is the exact derivation of the attention softmax temperature in a transformer?",
+      "present": false,
+      "answer": "Transformers are named in the schedule without a derivation in either development excerpt.",
+      "reviewed": true
+    },
+    {
+      "id": "L02-01",
+      "recording": "lecture-02",
+      "category": "request for example",
+      "query": "Find the clownfish classification example and explain how input, target, prediction and loss fit together.",
+      "present": true,
+      "answer": "An input depicting a clownfish goes through a parameterized model to predict a category, then a loss compares the prediction with the true category.",
+      "expected_start": 74.783,
+      "expected_end": 120.27,
+      "reviewed": true
+    },
+    {
+      "id": "L02-02",
+      "recording": "lecture-02",
+      "category": "paraphrase",
+      "query": "How does this lecture combine the loss from every training example into an optimization objective?",
+      "present": true,
+      "answer": "The objective adds the losses over the training dataset and the model parameters are chosen to minimize that sum.",
+      "expected_start": 155.87,
+      "expected_end": 181.717,
+      "reviewed": true
+    },
+    {
+      "id": "L02-03",
+      "recording": "lecture-02",
+      "category": "exact phrase",
+      "query": "Find 'first order optimization' and the discussion of the Hessian. What is evaluated at each order?",
+      "present": true,
+      "answer": "The lecture discusses evaluating the objective, its gradient for first-order optimization, and the Hessian for second-order optimization.",
+      "expected_start": 193.23,
+      "expected_end": 245.7,
+      "reviewed": true
+    },
+    {
+      "id": "L02-04",
+      "recording": "lecture-02",
+      "category": "paraphrase",
+      "query": "Why can descending the loss landscape leave you with a solution that is worse than the best possible one?",
+      "present": true,
+      "answer": "A nonconvex surface may contain multiple minima and descent can stop at a local one without guaranteeing a global optimum.",
+      "expected_start": 273.54,
+      "expected_end": 292.42,
+      "reviewed": true
+    },
+    {
+      "id": "L02-05",
+      "recording": "lecture-02",
+      "category": "request for example",
+      "query": "Show the two batch-size extremes and explain what one example versus the full dataset does to a gradient update.",
+      "present": true,
+      "answer": "A batch is a subset used to estimate the gradient. A size of one updates per example, while using all N examples gives full gradient descent and can be slow or costly.",
+      "expected_start": 386.49,
+      "expected_end": 433.61,
+      "reviewed": true
+    },
+    {
+      "id": "L02-06",
+      "recording": "lecture-02",
+      "category": "absent topic",
+      "query": "Which exponential decay coefficients does the instructor recommend for the Adam optimizer's two moment estimates?",
+      "present": false,
+      "answer": "The excerpts discuss gradients and SGD without prescribing Adam coefficients.",
+      "reviewed": true
+    },
+    {
+      "id": "L03-01",
+      "recording": "lecture-03",
+      "category": "paraphrase",
+      "query": "What three hurdles separate choosing a neural network family from doing well on new data?",
+      "present": true,
+      "answer": "Approximation asks if the family contains a suitable function, optimization asks if we can find it, and generalization asks if it works on unseen data.",
+      "expected_start": 139.14,
+      "expected_end": 194.49,
+      "reviewed": true
+    },
+    {
+      "id": "L03-02",
+      "recording": "lecture-03",
+      "category": "request for example",
+      "query": "Find the red-cross and green-circle example and explain why one layer followed by ReLU cannot separate the two classes.",
+      "present": true,
+      "answer": "The toy data has two coordinates and two classes. The one-layer model supplies one linear separator, and ReLU changes the outputs without changing that separator's geometry.",
+      "expected_start": 210.69,
+      "expected_end": 271.98,
+      "reviewed": true
+    },
+    {
+      "id": "L03-03",
+      "recording": "lecture-03",
+      "category": "exact phrase",
+      "query": "What named function is described as 'everywhere continuous but nowhere differentiable'?",
+      "present": true,
+      "answer": "The lecturer and audience identify Weierstrass's function.",
+      "expected_start": 314.43,
+      "expected_end": 331.25,
+      "reviewed": true
+    },
+    {
+      "id": "L03-04",
+      "recording": "lecture-03",
+      "category": "paraphrase",
+      "query": "Did the instructor present a definite answer about fitting Weierstrass's function with a neural network?",
+      "present": true,
+      "answer": "The possibility is posed as a motivating question and the instructor expresses uncertainty.",
+      "expected_start": 334.15,
+      "expected_end": 368.38,
+      "reviewed": true
+    },
+    {
+      "id": "L03-05",
+      "recording": "lecture-03",
+      "category": "paraphrase",
+      "query": "In the formal approximation setup, what does G represent and what does F represent?",
+      "present": true,
+      "answer": "G denotes the target family of curves and F the family of functions realized by a chosen neural-network architecture.",
+      "expected_start": 395.38,
+      "expected_end": 464.49,
+      "reviewed": true
+    },
+    {
+      "id": "L03-06",
+      "recording": "lecture-03",
+      "category": "absent topic",
+      "query": "Where does the lecture give a numerical upper bound on the width needed to approximate Weierstrass's function?",
+      "present": false,
+      "answer": "The examples raise the fitting question but give no numerical width bound.",
+      "reviewed": true
+    },
+    {
+      "id": "L04-01",
+      "recording": "lecture-04",
+      "category": "request for example",
+      "query": "Find the concrete example of separate calculations that make the first MLP layer easy to run in parallel.",
+      "present": true,
+      "answer": "The pointwise activation for each output neuron can be computed independently, allowing the first-layer computations to be parallelized.",
+      "expected_start": 155.24,
+      "expected_end": 189.3,
+      "reviewed": true
+    },
+    {
+      "id": "L04-02",
+      "recording": "lecture-04",
+      "category": "exact phrase",
+      "query": "Find 'weak inductive biases'. Why does that make an MLP data hungry?",
+      "present": true,
+      "answer": "A generic MLP has few assumptions about the target structure and may require a large amount of data to learn and generalize a complex function.",
+      "expected_start": 208.9,
+      "expected_end": 273.44,
+      "reviewed": true
+    },
+    {
+      "id": "L04-03",
+      "recording": "lecture-04",
+      "category": "request for example",
+      "query": "Show the high-resolution photo example and why a dense layer costs so much computation.",
+      "present": true,
+      "answer": "A dense layer takes a flattened high-resolution image as a large vector and multiplies it by a large dense weight matrix.",
+      "expected_start": 273.44,
+      "expected_end": 304.69,
+      "reviewed": true
+    },
+    {
+      "id": "L04-04",
+      "recording": "lecture-04",
+      "category": "paraphrase",
+      "query": "How does restricting the kinds of models we consider help when collecting extra examples is infeasible?",
+      "present": true,
+      "answer": "An architectural prior narrows the candidate functions, potentially letting fewer data points identify a better solution.",
+      "expected_start": 396.403,
+      "expected_end": 453.61,
+      "reviewed": true
+    },
+    {
+      "id": "L04-05",
+      "recording": "lecture-04",
+      "category": "absent topic",
+      "query": "What stride and padding should be used to preserve the spatial dimensions of a convolution with a five-by-five kernel?",
+      "present": false,
+      "answer": "Convolutions are introduced as a topic but the excerpts stop before a stride and padding calculation.",
+      "reviewed": true
+    },
+    {
+      "id": "L04-06",
+      "recording": "lecture-04",
+      "category": "absent topic",
+      "query": "How many trainable parameters are in ResNet-50's first convolution?",
+      "present": false,
+      "answer": "The excerpts contain no parameter count for a named ResNet architecture.",
+      "reviewed": true
+    }
+  ],
+  "label_review": "Official English captions read for the four excerpts. Answer spans were cross-checked against Whisper transcripts of the original audio before retrieval. Absence was reviewed against both excerpts in the relevant split."
+}

@@ -4,6 +4,7 @@ import html
 import json
 import logging
 import os
+import subprocess
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -11,9 +12,10 @@ import gradio as gr
 import numpy as np
 import soundfile as sf
 
-from .core import LABELS
+from .core import LABELS, PASSAGE_SECONDS, SEARCH_METHODS, SHORT_PASSAGE_SECONDS
 from .engine import Engine
 from .evaluation import run_saved_evaluation, validate_cases
+from .media import video_clip
 from .ui_assets import CSS, JS, timeline_html, transcript_html
 
 ENGINE = Engine()
@@ -214,7 +216,19 @@ def audio_clip(recording_id, start, end):
     return (16000, (np.clip(samples, -1, 1) * 32767).astype(np.int16))
 
 
-def search(query, scope, mode, method, seconds, count, strategy, padding, progress=gr.Progress()):
+def search(
+    query,
+    scope,
+    mode,
+    method,
+    seconds,
+    count,
+    strategy,
+    padding,
+    passage_seconds=PASSAGE_SECONDS,
+    cutoff=None,
+    progress=gr.Progress(),
+):
     try:
         hits, elapsed, warnings = ENGINE.search(
             query,
@@ -226,6 +240,8 @@ def search(query, scope, mode, method, seconds, count, strategy, padding, progre
             strategy,
             int(padding),
             progress,
+            passage_seconds=passage_seconds,
+            cutoff=cutoff if mode == "Spoken content" else None,
         )
         rows = [
             [
@@ -238,6 +254,7 @@ def search(query, scope, mode, method, seconds, count, strategy, padding, progre
                 round(p["play_start"], 2),
                 round(p["play_end"], 2),
                 round(p["similarity"], 4),
+                round(p["keyword_score"], 4),
                 round(p["rerank_score"], 3) if "rerank_score" in p else None,
                 p["text"],
             ]
@@ -246,45 +263,75 @@ def search(query, scope, mode, method, seconds, count, strategy, padding, progre
         options = [
             (f"{i + 1}. {p['title']} · {p['start']:.1f}s", str(i)) for i, p in enumerate(hits)
         ]
-        message = (
-            f"{len(hits)} candidates in {elapsed:.2f}s. Scores are not confidence probabilities. "
-            + " ".join(warnings)
-        )
-        return hits, rows, gr.update(choices=options, value=None), message
+        message = " ".join(warnings)
+        if hits:
+            message = f"{len(hits)} results in {elapsed:.2f}s. {message}"
+        elif "No confident match." not in warnings:
+            message = f"No matches found. {message}"
+        selected = "0" if hits else None
     except Exception as exc:
         raise friendly(exc) from exc
+    return (
+        hits,
+        rows,
+        gr.update(choices=options, value=selected),
+        message,
+        *open_result(selected, hits),
+    )
+
+
+def clip_preview(video=None, audio=None, description=""):
+    return (
+        gr.update(value=video, visible=video is not None),
+        gr.update(value=audio, visible=audio is not None),
+        description,
+    )
 
 
 def open_result(result_id, hits):
     if result_id is None or not hits:
-        return None, "", "", None, "", "", None, 0, 0
-    p = hits[int(result_id)]
-    index = ENGINE.store.load_index(p["recording_id"])
-    recording = index["recording"]
-    description = (
-        f"<h3>{html.escape(p['title'])}</h3>"
-        f"<p><b>Matched passage:</b> {p['start']:.1f}–{p['end']:.1f}s · "
-        f"<b>Expanded playback:</b> {p['play_start']:.1f}–{p['play_end']:.1f}s</p>"
-        f"<p>{html.escape(p['text'])}</p>"
-    )
-    if p.get("video_id"):
-        url = "https://www.youtube.com/watch?" + urlencode(
-            {"v": p["video_id"], "t": int(p["start"])}
+        return *clip_preview(), *clip_preview(), "", None, "", "", None, 0, 0
+    try:
+        p = hits[int(result_id)]
+        index = ENGINE.store.load_index(p["recording_id"])
+        recording = index["recording"]
+        start, end = p["play_start"], p["play_end"]
+        description = (
+            f"<h3>{html.escape(p['title'])}</h3>"
+            f"<p><b>Match:</b> {p['start']:.1f}–{p['end']:.1f}s · "
+            f"<b>Clip:</b> {start:.1f}–{end:.1f}s</p>"
+            f"<p>{html.escape(p['text'])}</p>"
         )
-        description += f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">Open original video at match</a>'
-    same = [r for r in hits if r["recording_id"] == p["recording_id"]]
-    offset = f'<span id="playback-offset" data-offset="{p["play_start"]}"></span>'
-    return (
-        audio_clip(p["recording_id"], p["play_start"], p["play_end"]),
-        description,
-        offset,
-        recording["wav"],
-        transcript_html(index["segments"], p),
-        timeline_html(index["chapters"], recording["duration"], same),
-        p["recording_id"],
-        p["play_start"],
-        p["play_end"],
-    )
+        if p.get("video_id"):
+            url = "https://www.youtube.com/watch?" + urlencode(
+                {"v": p["video_id"], "t": int(p["start"])}
+            )
+            description += f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">Open original video at match</a>'
+        path = None
+        if recording["video"]:
+            try:
+                path = video_clip(
+                    recording["video"], recording["wav"], start, end, gr.utils.get_upload_folder()
+                )
+            except (OSError, subprocess.SubprocessError, ValueError):
+                logging.warning("Could not render video for %s", p["recording_id"], exc_info=True)
+                description += "<p>Video processing failed. The audio clip is available below.</p>"
+        audio = audio_clip(p["recording_id"], start, end) if path is None else None
+        same = [r for r in hits if r["recording_id"] == p["recording_id"]]
+        offset = f'<span id="playback-offset" data-offset="{start}"></span>'
+        return (
+            *clip_preview(path, audio, description),
+            *clip_preview(path, audio, description),
+            offset,
+            recording["wav"],
+            transcript_html(index["segments"], p),
+            timeline_html(index["chapters"], recording["duration"], same),
+            p["recording_id"],
+            start,
+            end,
+        )
+    except Exception as exc:
+        raise friendly(exc) from exc
 
 
 def play_section(rid, cid):
@@ -294,8 +341,10 @@ def play_section(rid, cid):
         index = ENGINE.store.load_index(require_recording(rid))
         c = index["chapters"][int(cid)]
         return (
-            audio_clip(rid, c["start"], c["end"]),
-            f"<h3>{html.escape(c['title'])}</h3><p>{html.escape(c['summary'])}</p>",
+            *clip_preview(
+                audio=audio_clip(rid, c["start"], c["end"]),
+                description=f"<h3>{html.escape(c['title'])}</h3><p>{html.escape(c['summary'])}</p>",
+            ),
             f'<span id="playback-offset" data-offset="{c["start"]}"></span>',
             index["recording"]["wav"],
             transcript_html(index["segments"]),
@@ -344,8 +393,10 @@ def play_bookmark(mark_id):
             raise ValueError("Choose a saved bookmark.")
         index = ENGINE.store.load_index(m["recording_id"])
         return (
-            audio_clip(m["recording_id"], m["start"], m["end"]),
-            "<p>" + html.escape(m["note"]) + "</p>",
+            *clip_preview(
+                audio=audio_clip(m["recording_id"], m["start"], m["end"]),
+                description="<p>" + html.escape(m["note"]) + "</p>",
+            ),
             f'<span id="playback-offset" data-offset="{m["start"]}"></span>',
             index["recording"]["wav"],
             transcript_html(index["segments"]),
@@ -481,10 +532,12 @@ def evaluate(scope, methods, force=False, progress=gr.Progress()):
                 s["method"],
                 s["positive_queries"],
                 s["absent_queries"],
+                s["candidate_hit20"],
                 s["hit1"],
                 s["hit3"],
                 s["mrr3"],
                 s["mean_context_coverage"],
+                s["mean_first_clip_seconds"],
                 s["median_search_seconds"],
                 s["absent_queries_returning_candidates"],
             ]
@@ -517,7 +570,7 @@ def automatic_evaluation(enabled, scope, methods, progress=gr.Progress()):
 
 
 def build_demo():
-    with gr.Blocks(title="Find the Moment", css=CSS, js=JS) as demo:
+    with gr.Blocks(title="Find the Moment", css=CSS, js=JS, delete_cache=(3600, 86400)) as demo:
         hits = gr.State([])
         bookmark_recording = gr.State(None)
         gr.Markdown(
@@ -599,7 +652,7 @@ def build_demo():
             chapters_file = gr.File(label="Chapters JSON", interactive=False)
             with gr.Accordion("Back up or restore the recording library", open=False):
                 gr.Markdown(
-                    "A backup includes audio, transcripts, indexes, chapters, and bookmarks. Restore works only into an empty library. "
+                    "A backup includes saved media, transcripts, indexes, chapters, and bookmarks. Restore works only into an empty library. "
                     "Colab disks and ordinary Space disks are temporary; keep a backup or configure durable storage."
                 )
                 backup_button = gr.Button("Create portable library backup")
@@ -621,7 +674,7 @@ def build_demo():
                     label="Search mode",
                 )
                 method = gr.Dropdown(
-                    ["Keyword", "Semantic", "Hybrid", "Hybrid + reranker"],
+                    SEARCH_METHODS,
                     value="Hybrid + reranker",
                     label="Speech ranking",
                 )
@@ -630,15 +683,36 @@ def build_demo():
                 count = gr.Slider(1, 10, 5, step=1, label="Results")
                 padding = gr.Slider(0, 15, 3, step=1, label="Extra playback context seconds")
             strategy = gr.Radio(
-                ["Matched passage", "Explanation", "Topic section"],
+                ["Matched passage", "Explanation", "Setup and conclusion", "Topic section"],
                 value="Explanation",
                 label="Speech playback boundary strategy",
             )
+            with gr.Accordion("Passage length and confidence", open=False):
+                passage_seconds = gr.Radio(
+                    [
+                        (f"Standard · {PASSAGE_SECONDS}s", PASSAGE_SECONDS),
+                        (f"Short · {SHORT_PASSAGE_SECONDS}s", SHORT_PASSAGE_SECONDS),
+                    ],
+                    value=PASSAGE_SECONDS,
+                    label="Transcript passage length",
+                )
+                cutoff = gr.Number(label="Confidence cutoff for Spoken content")
+                gr.Markdown(
+                    "Leave blank to show ranked results. Use a cutoff calibrated for the same "
+                    "search settings and a comparable collection. The cutoff uses BM25 for "
+                    "Keyword, cosine similarity for Semantic and Hybrid, and the reranker score "
+                    "for Hybrid + reranker."
+                )
             search_button = gr.Button("Search selected recordings", variant="primary")
             gr.Markdown(
                 "Keyword search uses BM25. Hybrid combines BM25 and embeddings; the cross-encoder reranks the top 20 speech candidates. "
                 "Both mode interleaves speech and sound rankings. Nearest matches are not proof the requested content exists."
             )
+            search_status = gr.Markdown()
+            result_choice = gr.Dropdown(choices=[], label="Result to play")
+            result_card = gr.HTML()
+            result_video = gr.Video(label="Result clip", elem_id="result-video", visible=False)
+            result_audio = gr.Audio(label="Result clip", elem_id="result-audio", visible=False)
             results = gr.Dataframe(
                 headers=[
                     "Rank",
@@ -650,17 +724,17 @@ def build_demo():
                     "Play start",
                     "Play end",
                     "Cosine similarity",
+                    "BM25 score",
                     "Reranker score",
                     "Matched text",
                 ],
                 interactive=False,
             )
-            result_choice = gr.Dropdown(choices=[], label="Result to play")
-            open_button = gr.Button("Open selected result")
         with gr.Tab("Playback"):
             card = gr.HTML()
             offset = gr.HTML()
-            clip = gr.Audio(label="Selected clip", elem_id="clip-player")
+            clip_video = gr.Video(label="Selected clip", elem_id="clip-video", visible=False)
+            clip = gr.Audio(label="Selected clip", elem_id="clip-player", visible=False)
             timeline = gr.HTML()
             full_audio = gr.Audio(
                 label="Full recording — click timeline or transcript to seek",
@@ -692,7 +766,7 @@ def build_demo():
                 "The app cannot know correct answers from its own predictions. "
                 "Evaluation compares warm-query retrieval; it does not measure first-load or transcription time. "
                 "Positive hits require overlap covering 25% of the shorter target/match interval. "
-                "Absent-content queries report how many candidates were returned; no calibrated absence detector is claimed."
+                "The benchmark runner compares passage settings and tunes confidence cutoffs on separate development recordings."
             )
             load_labels = gr.Button("Load labels for selected library recording")
             label_editor = gr.Dataframe(
@@ -717,7 +791,7 @@ def build_demo():
                 )
                 import_label_button = gr.Button("Save labels from JSON")
             eval_methods = gr.CheckboxGroup(
-                ["Keyword", "Semantic", "Hybrid", "Hybrid + reranker"],
+                SEARCH_METHODS,
                 value=["Keyword", "Hybrid + reranker"],
                 label="Methods to compare",
             )
@@ -734,10 +808,12 @@ def build_demo():
                     "Method",
                     "Positive queries",
                     "Absent queries",
+                    "Candidate Hit@20",
                     "Hit@1",
                     "Hit@3",
                     "MRR@3",
                     "Mean context coverage",
+                    "Mean first clip seconds",
                     "Median search seconds",
                     "Absent queries returning candidates",
                 ],
@@ -757,6 +833,7 @@ def build_demo():
             stats,
         ]
         play_outputs = [
+            clip_video,
             clip,
             card,
             offset,
@@ -767,6 +844,7 @@ def build_demo():
             bookmark_start,
             bookmark_end,
         ]
+        result_outputs = [result_video, result_audio, result_card, *play_outputs]
         shared = {"concurrency_limit": 1, "concurrency_id": "media-work"}
         refresh_button.click(refresh, [], [active, scope, *browse], **shared)
         demo.load(refresh, [], [active, scope, *browse], **shared)
@@ -794,13 +872,25 @@ def build_demo():
             ),
         ]
         play_chapter.click(play_section, [active, chapter_choice], play_outputs, **shared)
-        search_button.click(
+        gr.on(
+            [search_button.click, query.submit],
             search,
-            [query, scope, mode, method, seconds, count, strategy, padding],
-            [hits, results, result_choice, status],
+            [
+                query,
+                scope,
+                mode,
+                method,
+                seconds,
+                count,
+                strategy,
+                padding,
+                passage_seconds,
+                cutoff,
+            ],
+            [hits, results, result_choice, search_status, *result_outputs],
             **shared,
         )
-        open_button.click(open_result, [result_choice, hits], play_outputs, **shared)
+        result_choice.input(open_result, [result_choice, hits], result_outputs, **shared)
         save_mark.click(
             save_bookmark,
             [bookmark_recording, bookmark_start, bookmark_end, note],

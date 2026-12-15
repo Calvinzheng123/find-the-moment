@@ -1,6 +1,7 @@
 """Media acquisition and normalization; no model inference."""
 
 import ipaddress
+import math
 import os
 import re
 import shutil
@@ -150,8 +151,8 @@ def source_key(upload, url):
 
 
 def prepare_source(upload, url, progress):
-    if shutil.which("ffmpeg") is None:
-        raise ValueError("FFmpeg is missing. Run the setup cell or add ffmpeg to packages.txt.")
+    if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
+        raise ValueError("Install FFmpeg and FFprobe before importing media.")
     directory = tempfile.mkdtemp(prefix="media_search_")
     try:
         progress(0.02, desc="Reading or downloading media…")
@@ -163,6 +164,25 @@ def prepare_source(upload, url, progress):
                 source, title, video_id = fetch_youtube(url.strip(), directory)
             else:
                 source, title, video_id = fetch_direct(url.strip(), directory)
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "V:0",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+                source,
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        video = source if probe.returncode == 0 and probe.stdout.strip() else None
+        # Preserve the video timeline when the audio track starts late or has gaps.
+        sync_audio = ["-af", "aresample=async=1:first_pts=0"] if video else []
         progress(0.08, desc="Extracting audio…")
         wav = str(Path(directory) / "recording.wav")
         result = subprocess.run(
@@ -177,6 +197,7 @@ def prepare_source(upload, url, progress):
                 "-vn",
                 "-t",
                 str(MAX_DURATION + 1),
+                *sync_audio,
                 "-ac",
                 "1",
                 "-ar",
@@ -197,12 +218,10 @@ def prepare_source(upload, url, progress):
             raise ValueError(
                 f"The recording exceeds the {MAX_DURATION // 60}-minute limit. Increase MAX_DURATION_SECONDS or use a shorter recording."
             )
-        # Only the decoded WAV is needed after indexing.
-        if not upload:
-            Path(source).unlink(missing_ok=True)
         return {
             "directory": directory,
             "wav": wav,
+            "video": video,
             "duration": info.duration,
             "frames": info.frames,
             "title": title,
@@ -211,3 +230,60 @@ def prepare_source(upload, url, progress):
     except Exception:
         shutil.rmtree(directory, ignore_errors=True)
         raise
+
+
+def video_clip(video, wav, start, end, cache_dir):
+    """Render the playback interval as an MP4 with the indexed audio track."""
+    if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end:
+        raise ValueError("Invalid clip bounds.")
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        prefix="moment-", suffix=".mp4", dir=cache_dir, delete=False
+    ) as output:
+        path = output.name
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                str(start),
+                "-i",
+                video,
+                "-ss",
+                str(start),
+                "-i",
+                wav,
+                "-t",
+                str(end - start),
+                "-map",
+                "0:V:0",
+                "-map",
+                "1:a:0",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                "-abort_on",
+                "empty_output_stream",
+                path,
+            ],
+            capture_output=True,
+            check=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError):
+        Path(path).unlink(missing_ok=True)
+        raise
+    return path

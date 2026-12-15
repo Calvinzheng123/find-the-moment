@@ -1,18 +1,24 @@
 """Persistent media processing, retrieval, correction, and collection search."""
 
 import logging
+import math
 import threading
 import time
 
 import numpy as np
 
 from .core import (
+    PASSAGE_SECONDS,
+    SEARCH_METHODS,
+    SHORT_PASSAGE_SECONDS,
     chapter_for,
     context_range,
     diverse,
     edit_chapter,
+    evidence_score,
     group_segments,
     merge_chapters,
+    passes_cutoff,
     retrieve,
     split_chapter,
     split_topics,
@@ -31,7 +37,7 @@ class Engine:
 
     def build_index(self, recording_id, segments, generated, progress):
         self.store.get(recording_id)
-        passages = group_segments(segments, 40, True)
+        passages = group_segments(segments)
         units = group_segments(segments, 30, False)
         vectors = (
             self.models.encode([p["text"] for p in passages], "Document")
@@ -86,11 +92,12 @@ class Engine:
         source_key(upload, url)
         started = time.perf_counter()
         prepared = prepare_source(upload, url, progress)
-        recording_id, reused = self.store.ingest(prepared)
+        with LOCK:
+            recording_id, reused = self.store.ingest(prepared)
         acquisition = time.perf_counter() - started
         existing = self.store.load_index(recording_id)
         if existing:
-            return recording_id, "Reused saved audio, transcript, chapters, and embeddings."
+            return recording_id, "Reused saved media, transcript, chapters, and embeddings."
         return recording_id, self.process(recording_id, generated, progress, acquisition)
 
     def process(self, recording_id, generated, progress, acquisition=0):
@@ -175,6 +182,23 @@ class Engine:
         self.store.save_sounds(recording_id, seconds, spans, vectors)
         return spans, vectors
 
+    def speech_passages(self, index, seconds, progress):
+        if seconds == PASSAGE_SECONDS:
+            return index["passages"], index["vectors"]
+        cached = self.store.load_passage_variant(index, seconds)
+        if cached is not None:
+            return cached
+        passages = group_segments(index["segments"], seconds)
+        vectors = index["vectors"][:0]
+        if passages:
+            progress(0.2, desc=f"Indexing short passages for {index['recording']['title']}…")
+            texts = [p["text"] for p in passages]
+            vectors = self.models.encode(texts, "Document")
+            for passage, label in zip(passages, self.models.classify(texts)):
+                passage.update(label)
+        self.store.save_passage_variant(index, seconds, passages, vectors)
+        return passages, vectors
+
     def search(
         self,
         query,
@@ -186,6 +210,10 @@ class Engine:
         strategy="Explanation",
         padding=3,
         progress=lambda *a, **k: None,
+        *,
+        passage_seconds=PASSAGE_SECONDS,
+        shortlist=None,
+        cutoff=None,
     ):
         if not query or not query.strip():
             raise ValueError("Enter a search question or sound description.")
@@ -193,6 +221,12 @@ class Engine:
             raise ValueError("Select at least one processed recording.")
         if mode not in {"Spoken content", "Sounds", "Both"}:
             raise ValueError("Invalid search mode.")
+        if method not in SEARCH_METHODS:
+            raise ValueError("Invalid speech ranking method.")
+        if passage_seconds not in (PASSAGE_SECONDS, SHORT_PASSAGE_SECONDS):
+            raise ValueError("Choose standard or short transcript passages.")
+        if cutoff is not None and (mode != "Spoken content" or not math.isfinite(cutoff)):
+            raise ValueError("Enter a finite confidence cutoff for Spoken content mode.")
         if count < 1 or count > 20:
             raise ValueError("Result count must be between 1 and 20.")
         started = time.perf_counter()
@@ -217,7 +251,8 @@ class Engine:
                 indexes[rid] = index
                 recording = index["recording"]
                 if mode in {"Spoken content", "Both"}:
-                    for p in index["passages"]:
+                    passages, vectors = self.speech_passages(index, passage_seconds, progress)
+                    for p in passages:
                         chapter = chapter_for(p["start"], p["end"], index["chapters"])
                         speech_items.append(
                             dict(
@@ -231,7 +266,7 @@ class Engine:
                                 else p.get("section_type", "Discussion"),
                             )
                         )
-                    speech_vectors.append(index["vectors"])
+                    speech_vectors.append(vectors)
                 if mode in {"Sounds", "Both"}:
                     spans, vectors = self.sounds(rid, int(seconds), progress)
                     ranked = retrieve(
@@ -256,6 +291,8 @@ class Engine:
             if speech_items:
                 corpus = np.concatenate(speech_vectors)
                 speech = retrieve(query, speech_items, corpus, q, method, 20)
+                if shortlist is not None:
+                    shortlist.extend(dict(p) for p in speech)
                 if method == "Hybrid + reranker":
                     progress(0.9, desc="Reranking candidate passages…")
                     try:
@@ -287,6 +324,11 @@ class Engine:
             else:
                 combined = speech if mode == "Spoken content" else all_sounds
             selected = diverse(combined, int(count))
+        if cutoff is not None and not passes_cutoff(
+            evidence_score(selected[0] if selected else None, method), cutoff
+        ):
+            selected = []
+            warnings.append("No confident match.")
         for p in selected:
             index = indexes[p["recording_id"]]
             r = index["recording"]

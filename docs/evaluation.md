@@ -16,19 +16,61 @@ Labels are saved in SQLite. An unchanged combination of labels, methods, recordi
 
 The MIT Lecture 01 preset is installed only for the matching original filename and full duration. Its labels come from the official captions and are initially unreviewed. The source is [MIT 6.7960, Fall 2024, Lecture 01](https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/mit6_7960f24_lec01_mp4/). Trimmed recordings may have different timestamp offsets.
 
+## Cross-recording benchmark
+
+The [benchmark manifest](../find_the_moment/data/mit_benchmark.json) contains 25 queries over the first eight minutes of four MIT 6.7960 recordings. It includes exact phrases, paraphrases, requests for examples, and questions whose answers are absent from both recordings in the relevant split. The 19 answer intervals were checked against the official captions and the Whisper transcripts of the corresponding audio before search. Lectures 1–2 are development, with 10 positive queries and three absent queries. Lectures 3–4 are held out, with nine positive queries and three absent queries. Each query searches both recordings in its split. [MIT OpenCourseWare lecture recordings](https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/lecture-videos/)
+
+The runner compares all four ranking methods under three configurations. **40s Explanation** is the current default. **15s Explanation** isolates the effect of shorter transcript-aligned matches. **15s Setup and conclusion** then changes playback expansion, looking for nearby setup and conclusion cues. All configurations use three seconds of padding.
+
+Download the four original MP4s to a local media directory. The runner checks their hashes, extracts the specified excerpts with FFmpeg, and uses the same Whisper, EmbeddingGemma 2, and reranker code as the app. It stores new reports in the output directory and keeps the indexes for repeat runs.
+
+```bash
+python -m find_the_moment.benchmark --media-dir ./mit-media --output ./benchmark-run
+```
+
+The published run includes [300 per-query results](../benchmarks/mit-6.7960/per-query.csv), [aggregate metrics and cutoffs](../benchmarks/mit-6.7960/summary.json), and [27 first-clip reviews](../benchmarks/mit-6.7960/clip-review.csv). In the per-query CSV, `shortlist` lists passages in their original retrieval order and `returned` lists the final results with their playback bounds. Filter on `split=test`, `case_id`, and `hit1` to compare methods on the same question.
+
+### Held-out results
+
+| Method with 40s Explanation | Candidate Hit@20 | Hit@1 | Mean answer coverage | Mean first clip |
+| --- | ---: | ---: | ---: | ---: |
+| Keyword | 9/9 | 6/9 | 54.6% | 55.3 s |
+| Semantic | 9/9 | 7/9 | 67.1% | 54.7 s |
+| Hybrid | 9/9 | 6/9 | 54.6% | 50.9 s |
+| Hybrid + reranker | 9/9 | 8/9 | 68.4% | 54.6 s |
+
+With the 40-second reranker configuration, one positive query missed at ranking and five first-ranked matches covered less than 95% of the labeled interval. For the reranker, 15s Explanation averaged 36.1% coverage and 33.2-second clips. Setup and conclusion increased those to 36.7% and 35.8 seconds. The caption-based review of actual playback intervals found standalone answers for 7/9 questions with 40s Explanation and 3/9 with each 15-second configuration. FFmpeg rendered all 27 clips, and their durations matched the reported bounds. The content review used their timed captions. These findings support keeping 40s Explanation as the default for now.
+
+### Confidence cutoff
+
+The runner fits one cutoff per method and passage configuration using development queries only. It minimizes the sum of the absent-match rate and the fraction of valid first hits suppressed. Ties favor retaining valid answers and leaving the cutoff disabled. It then applies those fixed cutoffs to the held-out queries. The CSV records the raw ranking and whether the cutoff would show it. The JSON includes counts and denominators.
+
+For 40s Explanation on the held-out split:
+
+| Method | Matches shown for absent queries, before → after | Valid first hits suppressed |
+| --- | ---: | ---: |
+| Keyword | 3/3 → 0/3 | 0/6 |
+| Semantic | 3/3 → 1/3 | 0/7 |
+| Hybrid | 3/3 → 1/3 | 0/6 |
+| Hybrid + reranker | 3/3 → 0/3 | 3/8 |
+
+To try a fitted cutoff, enter it under **Search → Passage length and confidence** while using the matching search settings. A rejected query shows **No confident match**. The cutoff uses BM25 for Keyword, cosine similarity for Semantic and Hybrid, or the reranker score for Hybrid + reranker. Leave it blank to see all ranked results. The scores are method-specific, and each split has just three absent examples. Calibrate on a comparable collection before using a cutoff for other recordings.
+
 ## Metrics
 
 | Metric | Definition |
 | --- | --- |
+| Candidate Hit@20 | Fraction of positive queries with a relevant passage in the retrieval shortlist before reranking or result deduplication |
 | Hit@1 | Fraction of positive queries whose first result overlaps the target |
 | Hit@3 | Fraction whose first three results contain an overlapping target |
 | MRR@3 | Mean reciprocal rank of the first correct result, up to rank three |
 | Context coverage | Fraction of the labeled answer included in the first playback clip |
+| First clip duration | Seconds in the first clip, averaged over positive queries that returned a clip |
 | Median search seconds | Median warm-query retrieval time |
 
-A retrieval hit requires overlap covering at least 25% of the shorter target or matched interval. This is a permissive temporal criterion; inspect whether the retrieved text actually answers the question. It does not require playback to cover the full answer.
+A retrieval hit requires overlap covering at least 25% of the shorter target or matched interval in the labeled recording. A **retrieval** miss lacks a hit in the top 20. A **ranking** miss contains a shortlist hit but misses at rank one. A **playback** miss ranks a hit first and covers under 95% of the answer interval. The independent standalone-answer review checks whether the needed information is present even when some surrounding context falls outside the clip.
 
-Absent-topic queries report how often candidates are returned. The app does not have a calibrated absence detector, so this is not negative-query accuracy. Search timing excludes ingestion, transcription, and initial model downloads.
+Ordinary library evaluation reports how often absent queries still return candidates. The benchmark also reports the cutoff's effect on absent queries and valid first hits. Search timing excludes ingestion, transcription, initial model loading, and clip rendering.
 
 ## Initial test
 
