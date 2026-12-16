@@ -196,6 +196,7 @@ def diverse(items, count):
         if any(
             item["recording_id"] == p["recording_id"]
             and item["mode"] == p["mode"]
+            and item["start"] is not None
             and item["start"] < p["end"]
             and item["end"] > p["start"]
             for p in selected

@@ -1,0 +1,43 @@
+[
+  {
+    "title": "Lecture · City gardens",
+    "lines": [
+      "Rain gardens collect runoff from sidewalks and roofs. Native sedges filter water before it drains into the soil.",
+      "A shallow basin slows the water down. A gravel overflow carries excess water away from building foundations.",
+      "Clay soil drains more slowly than sandy soil. Test drainage before choosing the location of a garden."
+    ],
+    "examples": [["What do rain gardens collect?", 0], ["Why test drainage before planting?", 2]]
+  },
+  {
+    "title": "Podcast · A quieter studio",
+    "lines": [
+      "Host: What made the biggest difference in your home studio? Guest: Moving the microphone closer reduced the room echo in my recordings.",
+      "Guest: A folded blanket behind the desk absorbed reflections from the bare wall. We kept the windows closed to reduce traffic noise.",
+      "Host: How did you compare takes? Guest: We matched playback volume and listened with headphones before choosing a take."
+    ],
+    "examples": [["How did the guest reduce room echo?", 0], ["How did they compare takes?", 2]]
+  },
+  {
+    "title": "Coding tutorial · Faster lookups",
+    "lines": [
+      "A linear scan visits each record until it finds a matching identifier. Repeated scans get expensive as the collection grows.",
+      "Build a dictionary keyed by identifier before processing requests. Use the get method with a default value for missing records.",
+      "Test duplicate identifiers explicitly. A later assignment replaces an earlier value unless the program rejects duplicates."
+    ],
+    "examples": [["How should missing records be handled?", 1], ["What happens with duplicate identifiers?", 2]]
+  },
+  {
+    "title": "Product presentation · Field notes",
+    "lines": [
+      "Field Notes saves observations offline when the survey crew loses reception. Notes stay on the device until a connection returns.",
+      "A sync indicator shows pending uploads. Tap the indicator to review failures and retry a single upload.",
+      "The export menu offers CSV for spreadsheets and JSON for retaining nested observations."
+    ],
+    "examples": [["How can I retry a failed upload?", 1], ["Which formats are available for export?", 2]]
+  },
+  {
+    "title": "Sound · Two rising chimes",
+    "sound": true,
+    "examples": [["Two short rising electronic chimes", "6–8 seconds"]]
+  }
+]

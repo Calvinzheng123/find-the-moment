@@ -190,6 +190,16 @@ class SearchTests(unittest.TestCase):
         result = self.web.search("query", ["id"], mode, method, 6, 5, "Explanation", 3)
         return self.engine.search.call_args.args[3], result[3]
 
+    def test_optional_cutoff_preserves_explicit_zero(self):
+        for raw, expected in [(None, None), ("  ", None), ("0", 0.0), ("-2.5", -2.5)]:
+            self.web.search(
+                "query", ["id"], "Spoken content", "Hybrid", 6, 5, "Explanation", 3, cutoff=raw
+            )
+            self.assertEqual(self.engine.search.call_args.kwargs["cutoff"], expected)
+        for raw in ("bad", "inf", "nan"):
+            with self.assertRaises(ValueError):
+                self.web.optional_cutoff(raw)
+
     def test_manual(self):
         for method in self.web.SEARCH_METHODS:
             self.assertEqual(self.search("Spoken content", method)[0], method)
@@ -212,9 +222,60 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(method, "Hybrid + reranker")
         self.assertIn("Speech ranking: Hybrid (reranker unavailable)", message)
 
+    def test_suggestion_runs_search_and_attributes_events(self):
+        import tempfile
+
+        from find_the_moment import events
+        from find_the_moment.storage import Store
+
+        with tempfile.TemporaryDirectory() as folder:
+            self.engine.store = Store(folder)
+            for origin in ("suggested", "related"):
+                self.web.search(
+                    "question",
+                    ["id"],
+                    "Spoken content",
+                    flags.AUTO,
+                    6,
+                    5,
+                    "Explanation",
+                    3,
+                    query_source=origin,
+                    clicked=dict(recording_id="id", passage_id=2, impression_id="list"),
+                )
+            rows = events.read(self.engine.store)
+        self.assertEqual(self.engine.search.call_count, 2)
+        self.assertEqual(self.engine.search.call_args.args[3], "Hybrid")
+        self.assertEqual(
+            [r["event_name"] for r in rows[:3]],
+            ["suggestion_clicked", "search_started", "search_completed"],
+        )
+        self.assertEqual(len({r["search_id"] for r in rows[:3]}), 1)
+        self.assertNotEqual(rows[0]["search_id"], rows[-1]["search_id"])
+        self.assertEqual(rows[-1]["resolution_source"], "Confidence")
+        self.assertEqual(rows[-1]["query_source"], "related")
+
     def test_auto(self):
         for mode in ("Both", "Spoken content"):
             method, message = self.search(mode, flags.AUTO)
             self.assertEqual(method, "Hybrid")
             self.assertIn("Speech ranking: Hybrid (Confidence)", message)
             self.resolve.assert_called_with("test-user")
+
+
+class VisibilityTests(unittest.TestCase):
+    def test_local_and_optional_flag(self):
+        with patch.dict(os.environ, CONFIG, clear=True), patch.object(flags, "_get_client") as get:
+            self.assertTrue(flags.suggestions_enabled())
+            get.assert_not_called()
+            os.environ["CONFIDENCE_SUGGESTIONS_FLAG_NAME"] = "ftm-suggested-questions"
+            evaluate = get.return_value.get_boolean_details
+            evaluate.return_value = FlagEvaluationDetails(
+                "ftm-suggested-questions.enabled", False, reason=Reason.TARGETING_MATCH
+            )
+            self.assertFalse(flags.suggestions_enabled())
+            self.assertEqual(evaluate.call_args.args[0], "ftm-suggested-questions.enabled")
+            del os.environ["CONFIDENCE_CLIENT_SECRET"]
+            self.assertTrue(flags.suggestions_enabled())
+            os.environ["FTM_SHOW_SUGGESTIONS"] = "false"
+            self.assertFalse(flags.suggestions_enabled())

@@ -54,7 +54,17 @@ For 40s Explanation on the held-out split:
 | Hybrid | 3/3 → 1/3 | 0/6 |
 | Hybrid + reranker | 3/3 → 0/3 | 3/8 |
 
-To try a fitted cutoff, enter it under **Search → Search and playback settings** while using the matching search settings. A rejected query shows **No confident match**. The cutoff uses BM25 for Keyword, cosine similarity for Semantic and Hybrid, or the reranker score for Hybrid + reranker. Leave it blank to see all ranked results. The scores are method-specific, and each split has just three absent examples. Calibrate on a comparable collection before using a cutoff for other recordings.
+To try a fitted cutoff, enter it under **Search → Advanced Settings** while using the matching search settings. A rejected query shows **No confident match**. The cutoff uses BM25 for Keyword, cosine similarity for Semantic and Hybrid, or the reranker score for Hybrid + reranker. Leave it blank to see all ranked results. The scores are method-specific, and each split has just three absent examples. Calibrate on a comparable collection before using a cutoff for other recordings.
+
+## Library evaluation and recommendation checks
+
+**Evaluation** runs the same saved cases and source scope for each selected method. Library runs now request five hits and use a new cache fingerprint. The published development and held-out benchmark still requests three. Previous benchmark scores below retain their original meaning.
+
+For each present case there is one labeled interval. A match must be in the same recording and overlap at least 25% of the shorter interval. With the first valid rank r up to five, Recall@5 and HitRate@5 both equal 1, reciprocal rank is 1/r and binary NDCG@5 is 1/log₂(1+r). Later overlapping passages get no extra credit. Misses score zero. Average over positive cases. Explicit absences are excluded from these means and evaluated for returned candidates separately. Missing or invalid positive boundaries require correction. Untimed results cannot count as temporal hits. Review labels before interpreting scores. Mean, median and P95 use warmed engine searches across all cases. Inspect exported warnings for local model fallback.
+
+Under **Recommendation evaluation**, question coverage is indexed sources with a nonempty list divided by all indexed sources, including sound-only entries. Evidence and retrieval acceptance counts candidates passing both checks divided by processed candidates. Near-duplicate rate divides duplicate rejections by those passing both checks. Diversity averages pairwise cosine distance within each list of two or more, then averages across eligible lists. Chapter coverage divides represented chapters by chapters in cached generations. Empty denominators stay blank. See [interaction metrics](event_tracking.md) for CTR and playback.
+
+These checks diagnose the generation pipeline. Human judgments require separate review. Reusing a generated question and its own retrieval-validated passage as a final benchmark would bias results. Tune parameters on development recordings and evaluate once on independently labeled held-out material.
 
 ## Metrics
 
