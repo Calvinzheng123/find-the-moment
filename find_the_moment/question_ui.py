@@ -9,15 +9,27 @@ from .feature_flags import suggestions_enabled
 from .recommendations import cached, pending, schedule
 
 
-def buttons(count):
+def buttons(count, prefix="suggested"):
     return [
-        gr.Button(visible=False, size="sm", elem_classes="example-button") for _ in range(count)
+        gr.Button(visible=False, size="sm", elem_id=f"{prefix}-{i}", elem_classes="example-button")
+        for i in range(count)
     ]
+
+
+def display(item):
+    category = {
+        "definition": "Understand",
+        "explanation": "Dive deeper",
+        "example": "Example",
+        "comparison": "Compare",
+        "conclusion": "Key takeaway",
+    }.get(item.get("category"))
+    return (category + "   ·   " if category else "") + item["question"]
 
 
 def updates(items, count):
     return [
-        gr.update(value=items[i]["question"], visible=True)
+        gr.update(value=display(items[i]), visible=True)
         if i < len(items)
         else gr.update(visible=False)
         for i in range(count)
@@ -25,10 +37,12 @@ def updates(items, count):
 
 
 def suggestions(engine, scope, identity):
-    with gr.Column(visible=False) as panel:
+    with gr.Column(visible=False, elem_id="suggested") as panel:
         with gr.Row():
-            label = gr.Markdown("**Suggested questions** · Select a source or generate questions.")
-            regenerate = gr.Button("Regenerate", size="sm", scale=0)
+            label = gr.Markdown()
+            regenerate = gr.Button(
+                "Refresh suggestions", size="sm", scale=0, min_width=145, elem_id="regenerate"
+            )
         controls = buttons(5)
         state = gr.State([])
         timer = gr.Timer(4, active=False)
@@ -42,12 +56,16 @@ def suggestions(engine, scope, identity):
             groups = [cached(engine.store, rid).get("questions", []) for rid in ids]
             items = [q for row in zip_longest(*groups) for q in row if q][:5]
             message = (
-                "**Suggested questions** · Generated from your sources"
+                "### Explore this recording"
+                if len(ids) == 1 and items
+                else "### Explore these recordings"
                 if items
-                else "No suggestions yet. Try Regenerate."
+                else "No questions available yet. Refresh suggestions to try again."
             )
             if busy:
-                message = "Generating questions… Search is ready."
+                message = (
+                    'Generating questions… You can search now.<div class="busy-placeholder"></div>'
+                )
             items = impressions(engine.store, items, previous, identity, ids)
             return (
                 items,
@@ -61,7 +79,7 @@ def suggestions(engine, scope, identity):
                 [],
                 "Suggestions unavailable.",
                 gr.update(active=False),
-                gr.update(visible=False),
+                gr.update(visible=True),
                 *updates([], 5),
             )
 

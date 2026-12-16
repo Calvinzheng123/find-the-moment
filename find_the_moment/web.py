@@ -14,17 +14,17 @@ import gradio as gr
 import numpy as np
 import soundfile as sf
 
-from . import analytics, events, feature_flags, result_ui
+from . import analytics, events, feature_flags, result_ui, workspace
 from .core import LABELS, PASSAGE_SECONDS, SEARCH_METHODS, SHORT_PASSAGE_SECONDS
 from .demo import DEMO_TITLE, example_queries
 from .engine import Engine
 from .evaluation import run_saved_evaluation, validate_cases
-from .import_ui import source_panel
+from .import_ui import preview_links, source_panel
 from .library_ui import source_cards
 from .media import video_clip
 from .question_ui import buttons, suggestions, updates
 from .recommendations import related, schedule
-from .ui_assets import CSS, HEADER, JS, timeline_html, transcript_html
+from .ui_assets import CSS, JS, timeline_html, transcript_html
 
 ENGINE = Engine()
 
@@ -397,7 +397,7 @@ def search(
                 if p["playable"]
                 else " · Playback unavailable"
             )
-            p["excerpt"] = result_ui.highlight(p["text"][:450], query)
+            p["excerpt"] = result_ui.highlight(workspace.excerpt(p["text"]), query)
         selected = "0" if hits else None
         previews = open_result(selected, hits)
         events.record(
@@ -429,12 +429,12 @@ def search(
         message,
         *previews,
         gr.update(visible=bool(hits)),
-        f"**{len(hits)} matches**"
+        f"**{len(hits)} {'moment' if len(hits) == 1 else 'moments'} found** · {elapsed:.2f} seconds"
         if hits
         else (
-            "No confident match. Adjust the cutoff in Advanced Settings."
+            "No confident match. Try a broader query or adjust the cutoff in Developer mode."
             if "No confident match." in warnings
-            else "No matches. Try another phrase or check your source selection."
+            else "No matches. Try a broader phrase, search all recordings or adjust your filters."
         ),
         [*history, query][-25:],
         followups,
@@ -460,21 +460,20 @@ def open_result(result_id, hits):
 
 def prepare_result(result_id, hits):
     if result_id is None or not hits:
-        return *clip_preview(), *clip_preview(), "", None, "", "", None, 0, 0
+        return *clip_preview(), "", None, "", "", None, 0, 0
     try:
         p = hits[int(result_id)]
         index = ENGINE.store.load_index(p["recording_id"])
         recording = index["recording"]
         start, end = p["play_start"], p["play_end"]
         description = (
-            '<article class="moment-card">'
+            f'<article class="moment-card" data-result="{p["result_id"]}" data-playable="{int(p["playable"])}">'
             f"<h3>{html.escape(p['title'])}</h3>"
             f"<div>{html.escape(p.get('interval', ''))}</div>"
-            f"<p>{html.escape(p['text'])}</p></article>"
+            "</article>"
         )
         if not recording["media"]:
             return (
-                *clip_preview(description=description),
                 *clip_preview(description=description),
                 "",
                 None,
@@ -502,7 +501,6 @@ def prepare_result(result_id, hits):
         same = [r for r in hits if r["recording_id"] == p["recording_id"]]
         offset = f'<span id="playback-offset" data-offset="{start}"></span>'
         return (
-            *clip_preview(path, audio, description),
             *clip_preview(path, audio, description),
             offset,
             output_file(recording["wav"]),
@@ -587,7 +585,7 @@ def play_bookmark(mark_id):
         return (
             *clip_preview(
                 audio=audio_clip(m["recording_id"], m["start"], m["end"]),
-                description="<p>" + html.escape(m["note"]) + "</p>",
+                description=f"<h3>{html.escape(m['title'])}</h3><p>{html.escape(m['note'])}</p>",
             ),
             f'<span id="playback-offset" data-offset="{m["start"]}"></span>',
             output_file(index["recording"]["wav"]),
@@ -776,368 +774,501 @@ def build_demo():
     demo_id = next(
         (r["id"] for r in recordings if r["title"] == DEMO_TITLE and r["active_index"]), None
     )
-    theme = gr.themes.Soft(
-        primary_hue="teal",
-        secondary_hue="teal",
-        neutral_hue="slate",
-        font=["ui-sans-serif", "system-ui", "sans-serif"],
-        font_mono=["ui-monospace", "monospace"],
-    ).set(
-        block_label_background_fill="transparent",
-        block_label_text_color="#334155",
-        block_label_text_weight="600",
-        block_label_padding="2px 0",
-        checkbox_label_background_fill_selected="#08796e",
-        button_primary_background_fill="#08796e",
-        input_placeholder_color="#596d80",
-        color_accent="#08796e",
-    )
     with gr.Blocks(
-        title="Find the Moment", theme=theme, css=CSS, js=JS, delete_cache=(3600, 86400)
+        title="Find the Moment", theme=workspace.theme(), css=CSS, js=JS, delete_cache=(3600, 86400)
     ) as demo:
         hits = gr.State([])
         identity = gr.State(events.session)
         selected_context = gr.State(None)
-        clicked = gr.State(None)
         bookmark_recording = gr.State(None)
-        gr.HTML(HEADER, elem_id="moment-banner", padding=False)
-        status = gr.Markdown()
-        with gr.Tabs(selected="search") as tabs:
-            with gr.Tab("Search", id="search"):
-                with gr.Column(elem_id="search-panel"):
-                    with gr.Row(equal_height=True):
-                        query = gr.Textbox(
-                            label="Search your recordings",
-                            placeholder="Search speech or sounds…",
-                            show_label=False,
-                            container=False,
-                            scale=6,
-                            max_lines=3,
-                            elem_id="moment-query",
-                        )
-                        search_button = gr.Button(
-                            "Search",
-                            variant="primary",
-                            scale=1,
-                            min_width=110,
-                            elem_id="find-button",
-                        )
-                    with gr.Row(equal_height=True):
-                        scope = gr.Dropdown(
-                            choices=choices(),
-                            multiselect=True,
-                            label="Recordings",
-                            scale=5,
-                            min_width=220,
-                        )
-                        add_source = gr.Button("+ Add source", scale=1, min_width=125)
-                    with gr.Row():
-                        mode = gr.Radio(
-                            ["Spoken content", "Sounds", "Both"],
-                            value="Spoken content",
-                            label="Search mode",
-                            min_width=290,
-                        )
-                    with gr.Accordion("Advanced Settings", open=False):
-                        method = gr.Dropdown(
-                            [feature_flags.AUTO, *SEARCH_METHODS],
-                            value=feature_flags.default_selection(),
-                            label="Speech ranking",
-                            min_width=290,
-                        )
-                        with gr.Row():
-                            seconds = gr.Slider(2, 30, 6, step=2, label="Sound window seconds")
-                            count = gr.Slider(1, 10, 5, step=1, label="Results")
-                            padding = gr.Slider(
-                                0, 15, 3, step=1, label="Extra playback context seconds"
-                            )
-                        strategy = gr.Radio(
-                            [
-                                "Matched passage",
-                                "Explanation",
-                                "Setup and conclusion",
-                                "Topic section",
-                            ],
-                            value="Explanation",
-                            label="Speech playback boundary strategy",
-                        )
-                        passage_seconds = gr.Radio(
-                            [
-                                (f"Standard · {PASSAGE_SECONDS}s", PASSAGE_SECONDS),
-                                (f"Short · {SHORT_PASSAGE_SECONDS}s", SHORT_PASSAGE_SECONDS),
-                            ],
-                            value=PASSAGE_SECONDS,
-                            label="Transcript passage length",
-                        )
-                        cutoff = gr.Textbox(
-                            label="Confidence cutoff for Spoken content",
-                            placeholder="Optional · show all ranked results",
-                            max_lines=1,
-                        )
-                        gr.Markdown(
-                            "Leave blank to show ranked results. Use a cutoff calibrated for the same "
-                            "search settings and a comparable collection. The cutoff uses BM25 for "
-                            "Keyword, cosine similarity for Semantic and Hybrid, and the reranker score "
-                            "for Hybrid + reranker."
-                        )
-                suggestion_buttons, suggestion_state, refresh_suggestions = suggestions(
-                    ENGINE, scope, identity
-                )
-                examples = []
-                if demo_id:
-                    with gr.Column(elem_id="example-panel"):
-                        gr.Markdown("### Try a question  ·  MIT 6.7960")
-                        with gr.Row():
-                            for name, question in example_queries():
-                                examples.append(
-                                    (gr.Button(name, elem_classes="example-button"), question)
+        recent = gr.State({})
+        history = gr.State([])
+        related_state = gr.State([])
+        status = gr.Markdown(elem_id="notice")
+        with gr.Row(elem_id="shell"):
+            add_source, nav, filter_sources, all_sources, listing = workspace.sidebar()
+            with gr.Column(elem_id="canvas", min_width=0):
+                with gr.Row(elem_id="topbar"):
+                    gr.Button("Menu", elem_id="rail-toggle", size="sm", scale=0, min_width=72)
+                    drop = gr.Button("Upload recording", elem_id="drop-shortcut")
+                    location = gr.HTML(elem_id="location")
+                    gr.Button("Theme", elem_id="theme-toggle", scale=0, min_width=74, size="sm")
+                with gr.Tabs(selected="search", elem_id="pages") as tabs:
+                    with gr.Tab("Home", id="search", elem_id="page-search"):
+                        with gr.Row(elem_id="workbench"):
+                            with gr.Column(elem_id="main-search", min_width=0):
+                                gr.HTML(
+                                    '<div class="intro"><h1>Find the Moment</h1><p>Search inside lectures, podcasts, and videos.</p></div>',
+                                    padding=False,
                                 )
-                        gr.Markdown(
-                            "[MIT OpenCourseWare · Lecture 1](https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/mit6_7960f24_lec01_mp4/) · First 5:10 · [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)"
+                                with gr.Row(elem_id="query-box", equal_height=True):
+                                    query = gr.Textbox(
+                                        label="Search your recordings",
+                                        placeholder="Search your recordings or paste a link...",
+                                        show_label=False,
+                                        container=False,
+                                        scale=5,
+                                        min_width=0,
+                                        max_lines=1,
+                                        elem_id="moment-query",
+                                    )
+                                    search_button = gr.Button(
+                                        "Search",
+                                        variant="primary",
+                                        scale=0,
+                                        min_width=104,
+                                        elem_id="find-button",
+                                    )
+                                with gr.Row(elem_id="scope-controls"):
+                                    mode = gr.Radio(
+                                        ["Spoken content", "Sounds", "Both"],
+                                        value="Spoken content",
+                                        label="Search mode",
+                                        show_label=False,
+                                        container=False,
+                                        elem_id="search-mode",
+                                        min_width=215,
+                                    )
+                                    with gr.Accordion(
+                                        "Sources", open=False, elem_id="scope-options"
+                                    ):
+                                        scope = gr.Dropdown(
+                                            choices=choices(),
+                                            multiselect=True,
+                                            label="Search within",
+                                            elem_id="scope",
+                                        )
+                                with gr.Column(
+                                    visible=not recordings, elem_id="welcome"
+                                ) as welcome:
+                                    gr.HTML(
+                                        "<h2>Start with a recording</h2><p>Add a source to explore questions and jump to the moments that answer them.</p>"
+                                    )
+                                    with gr.Row():
+                                        paste = gr.Button("Paste a link", variant="primary")
+                                        upload_shortcut = gr.Button(
+                                            "Upload a recording", elem_id="upload-shortcut"
+                                        )
+                                        try_demo = gr.Button("Try a demo")
+                                match_status = gr.Markdown(elem_id="found")
+                                result_choice = gr.Dropdown(
+                                    choices=[], label="Current moment", visible=False
+                                )
+                                ranked_cards = gr.Column(elem_id="ranked-cards")
+                                with gr.Column(visible=False, elem_id="related") as related_panel:
+                                    gr.Markdown("### Explore related questions")
+                                    related_buttons = buttons(3, "related")
+                                with gr.Column(elem_id="discovery") as discovery:
+                                    gallery = gr.Column(elem_id="gallery")
+                                    suggestion_buttons, suggestion_state, refresh_suggestions = (
+                                        suggestions(ENGINE, scope, identity)
+                                    )
+                                    examples = []
+                                    if demo_id:
+                                        with gr.Column(elem_id="example-panel") as example_panel:
+                                            gr.Markdown("### Try a question  ·  MIT 6.7960")
+                                            with gr.Row():
+                                                for name, question in example_queries():
+                                                    examples.append(
+                                                        (
+                                                            gr.Button(
+                                                                name, elem_classes="example-button"
+                                                            ),
+                                                            question,
+                                                        )
+                                                    )
+                                            gr.Markdown(
+                                                "[MIT OpenCourseWare · Lecture 1](https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024/resources/mit6_7960f24_lec01_mp4/) · First 5:10 · [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)"
+                                            )
+
+                                    topics = gr.Column(elem_id="topics")
+                                dev_info = gr.Column(visible=False, elem_id="dev-info")
+                            with gr.Column(
+                                visible=False, elem_id="player", min_width=0
+                            ) as playback:
+                                with gr.Row(elem_id="player-nav"):
+                                    gr.Markdown("### Now exploring")
+                                    back = gr.Button(
+                                        "Previous",
+                                        elem_id="previous-moment",
+                                        size="sm",
+                                        scale=0,
+                                        min_width=54,
+                                    )
+                                    forward = gr.Button(
+                                        "Next",
+                                        elem_id="next-moment",
+                                        size="sm",
+                                        scale=0,
+                                        min_width=48,
+                                    )
+                                    collapse = gr.Button(
+                                        "Hide",
+                                        size="sm",
+                                        elem_id="hide-player",
+                                        scale=0,
+                                        min_width=42,
+                                    )
+                                card = gr.HTML(elem_id="clip-info", padding=False)
+                                clip_video = gr.Video(
+                                    label="Moment",
+                                    show_label=False,
+                                    elem_id="clip-video",
+                                    visible=False,
+                                )
+                                clip = gr.Audio(
+                                    label="Moment",
+                                    show_label=False,
+                                    elem_id="clip-player",
+                                    visible=False,
+                                )
+                                offset = gr.HTML(elem_id="offset-data", padding=False)
+                                gr.HTML(
+                                    '<div class="transport"><button type="button" id="play-pause" aria-label="Play or pause">Play</button><button type="button" data-jump="-10" title="Back ten seconds">−10s</button><output id="elapsed">0:00</output><button type="button" data-jump="10" title="Forward ten seconds">+10s</button><select aria-label="Playback speed" id="rate"><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select>× <input type="range" aria-label="Volume" title="Volume" id="volume" min="0" max="1" step="0.05" value="1"></div>',
+                                    padding=False,
+                                )
+                                timeline = gr.HTML(elem_id="timeline", padding=False)
+                                full_audio = gr.Audio(
+                                    label="Full recording",
+                                    elem_id="recording-player",
+                                    type="filepath",
+                                    show_label=False,
+                                )
+                                with gr.Accordion(
+                                    "Bookmark moment", open=False, elem_id="save-moment"
+                                ):
+                                    with gr.Row():
+                                        bookmark_start = gr.Number(label="Start (s)", min_width=100)
+                                        bookmark_end = gr.Number(label="End (s)", min_width=100)
+                                    note = gr.Textbox(label="Note")
+                                    save_mark = gr.Button("Save bookmark")
+                                with gr.Row(elem_id="transcript-head"):
+                                    gr.Markdown("### Transcript")
+                                    gr.Checkbox(
+                                        label="Auto-scroll",
+                                        value=True,
+                                        container=False,
+                                        elem_id="follow",
+                                        min_width=108,
+                                    )
+                                synced = gr.HTML(elem_id="synced", padding=False)
+                    with gr.Tab("Add source", id="import", elem_id="page-import"):
+                        importer = source_panel(ENGINE, identity)
+                        generated = importer.generated
+                    with gr.Tab("Settings", id="settings", elem_id="page-settings"):
+                        gr.Markdown("## Settings")
+                        developer = gr.Checkbox(
+                            label="Developer mode",
+                            value=False,
+                            elem_id="developer-mode",
+                            info="Show ranking controls, retrieval scores, evaluations and local diagnostics.",
                         )
-                else:
-                    empty_hint = gr.Markdown(
-                        "Use **+ Add source** to import a recording or try a demo.",
-                        visible=not recordings,
-                    )
-                    scope.change(
-                        lambda ids: gr.update(visible=not ids), scope, empty_hint, queue=False
-                    )
-                with gr.Accordion("Developer Details", open=False):
-                    search_status = gr.Textbox(
-                        label="Ranking and timings", interactive=False, elem_id="search-status"
-                    )
-                    results = gr.Dataframe(
-                        headers=[
-                            "Rank",
-                            "Recording",
-                            "Mode",
-                            "Likely type",
-                            "Match start",
-                            "Match end",
-                            "Play start",
-                            "Play end",
-                            "Cosine similarity",
-                            "BM25 score",
-                            "Reranker score",
-                            "Matched text",
-                        ],
-                        interactive=False,
-                    )
-                match_status = gr.Markdown()
-                with gr.Column(visible=False, elem_id="moment-results") as matches:
-                    result_choice = gr.Dropdown(choices=[], label="Result to play", visible=False)
-                    with gr.Row():
-                        with gr.Column():
-                            result_video = gr.Video(
-                                label="Result clip", elem_id="result-video", visible=False
+                        show_history = gr.Checkbox(
+                            label="Show recent searches on Home",
+                            value=False,
+                            info="This session only. Search text stays out of event logs.",
+                        )
+                        gr.Button("Clear session search history", size="sm").click(
+                            lambda: ([], [], gr.update(visible=False)),
+                            outputs=[history, related_state, related_panel],
+                        )
+                        with gr.Accordion("Playback and search preferences", open=False):
+                            with gr.Row():
+                                seconds = gr.Slider(2, 30, 6, step=2, label="Sound window seconds")
+                                count = gr.Slider(1, 10, 5, step=1, label="Results")
+                                padding = gr.Slider(
+                                    0, 15, 3, step=1, label="Extra playback context seconds"
+                                )
+                            strategy = gr.Radio(
+                                [
+                                    "Matched passage",
+                                    "Explanation",
+                                    "Setup and conclusion",
+                                    "Topic section",
+                                ],
+                                value="Explanation",
+                                label="Playback boundaries",
                             )
-                            result_audio = gr.Audio(
-                                label="Result clip", elem_id="result-audio", visible=False
+                        with gr.Column(visible=False) as dev_settings:
+                            gr.Markdown("### Speech ranking")
+                            method = gr.Dropdown(
+                                [feature_flags.AUTO, *SEARCH_METHODS],
+                                value=feature_flags.default_selection(),
+                                label="Speech ranking",
+                                min_width=290,
                             )
-                        result_card = gr.HTML()
-                with gr.Accordion("Playback, timeline and transcript", open=False) as playback:
-                    card = gr.HTML()
-                    offset = gr.HTML()
-                    clip_video = gr.Video(
-                        label="Selected clip", elem_id="clip-video", visible=False
-                    )
-                    clip = gr.Audio(label="Selected clip", elem_id="clip-player", visible=False)
-                    timeline = gr.HTML()
-                    full_audio = gr.Audio(
-                        label="Full recording — click timeline or transcript to seek",
-                        elem_id="recording-player",
-                        type="filepath",
-                    )
-                    synced = gr.HTML()
-                    gr.Markdown(
-                        "The transcript highlights during full-recording or clip playback. Orange transcript borders indicate the matched passage; playback may include additional context."
-                    )
-                    with gr.Row():
-                        bookmark_start = gr.Number(label="Bookmark start seconds")
-                        bookmark_end = gr.Number(label="Bookmark end seconds")
-                    note = gr.Textbox(label="Bookmark note")
-                    save_mark = gr.Button("Save bookmark for current playback recording")
-                ranked_cards = gr.Column()
-                history = gr.State([])
-                related_state = gr.State([])
-                with gr.Column(visible=False) as related_panel:
-                    gr.Markdown("### Related questions")
-                    related_buttons = buttons(3)
-                gr.Button("Clear session search history", size="sm").click(
-                    lambda: ([], [], gr.update(visible=False)),
-                    outputs=[history, related_state, related_panel],
-                )
-            with gr.Tab("Library", id="library"):
-                import_job, generated = source_panel(ENGINE, identity)
-                gr.Markdown("## Saved recordings")
-                browser = gr.Column()
-                with gr.Row():
-                    active = gr.Dropdown(choices=choices(), label="Saved recording")
-                    refresh_button = gr.Button("Refresh library")
-                    process_button = gr.Button("Reprocess recording")
-                stats = gr.Textbox(label="Source details", interactive=False)
-                chapter_table = gr.Dataframe(
-                    headers=[
-                        "Section",
-                        "Start seconds",
-                        "End seconds",
-                        "Title",
-                        "Likely type",
-                        "Summary",
-                        "Metadata source",
-                    ],
-                    datatype=["number", "number", "number", "str", "str", "str", "str"],
-                    interactive=False,
-                )
-                chapter_choice = gr.Dropdown(choices=[], label="Chapter to play or edit")
-                play_chapter = gr.Button("Play selected chapter")
-                with gr.Accordion("Edit chapter titles and boundaries", open=False):
-                    title = gr.Textbox(label="Title")
-                    label = gr.Dropdown(LABELS, value="Discussion", label="Section type")
-                    with gr.Row():
-                        start = gr.Number(label="Start seconds")
-                        end = gr.Number(label="End seconds")
-                    save_chapter = gr.Button("Save chapter changes")
-                    split_time = gr.Number(label="Split at seconds (snaps to transcript boundary)")
-                    with gr.Row():
-                        split = gr.Button("Split chapter")
-                        merge = gr.Button("Merge with following chapter")
-                with gr.Accordion("Correct transcript and reindex", open=False):
-                    gr.Markdown(
-                        "Edit text and timestamps below. Saving rebuilds chapters and resets current chapter edits; previous index versions remain on disk."
-                    )
-                    transcript_editor = gr.Dataframe(
-                        headers=["Start seconds", "End seconds", "Text"],
-                        datatype=["number", "number", "str"],
-                        type="array",
-                        interactive=True,
-                    )
-                    save_transcript = gr.Button("Save corrections and rebuild index")
-                with gr.Accordion("Download transcript and chapters", open=False):
-                    transcript_file = gr.File(label="Timestamped transcript", interactive=False)
-                    chapters_file = gr.File(label="Chapters JSON", interactive=False)
-                with gr.Accordion("Back up or restore the recording library", open=False):
-                    gr.Markdown(
-                        "A backup includes saved media, transcripts, indexes, chapters, and bookmarks. Restore works only into an empty library. "
-                        "Colab disks and ordinary Space disks are temporary; keep a backup or configure durable storage."
-                    )
-                    backup_button = gr.Button("Create portable library backup")
-                    backup_file = gr.File(label="Download library backup", interactive=False)
-                    restore_file = gr.File(
-                        label="Upload a library backup ZIP", type="filepath", file_types=[".zip"]
-                    )
-                    restore_button = gr.Button("Restore into empty library")
-            with gr.Tab("Bookmarks", id="bookmarks"):
-                marks = gr.Dataframe(
-                    headers=["Recording", "Start", "End", "Note"], interactive=False
-                )
-                mark_choice = gr.Dropdown(choices=[], label="Saved bookmark")
-                with gr.Row():
-                    refresh_marks = gr.Button("Refresh bookmarks")
-                    play_mark = gr.Button("Play bookmark")
-                    delete_mark = gr.Button("Delete selected bookmark")
-                marks_file = gr.File(label="Export bookmarks JSON", interactive=False)
-            with gr.Tab("Evaluation", id="evaluation"):
-                with gr.Accordion("Offline retrieval evaluation", open=False):
-                    gr.Markdown(
-                        "Answer labels are saved in your recording library; JSON is optional. "
-                        "For the matching full MIT Lecture 01 filename/duration, official caption-based labels are preloaded. "
-                        "Select a recording in Library, then load or edit its labels below. "
-                        "The app cannot know correct answers from its own predictions. "
-                        "Evaluation compares warm-query retrieval; it does not measure first-load or transcription time. "
-                        "Positive hits require overlap covering 25% of the shorter target/match interval. "
-                        "The benchmark runner compares passage settings and tunes confidence cutoffs on separate development recordings."
-                    )
-                    load_labels = gr.Button("Load labels for selected library recording")
-                    label_editor = gr.Dataframe(
-                        headers=[
-                            "Query",
-                            "Present",
-                            "Expected start seconds",
-                            "Expected end seconds",
-                            "Label source",
-                            "Reviewed",
-                        ],
-                        datatype=["str", "bool", "number", "number", "str", "bool"],
-                        type="array",
-                        interactive=True,
-                    )
-                    save_label_button = gr.Button("Save answer labels")
-                    with gr.Accordion("Optional JSON import/export", open=False):
-                        template_button = gr.Button(
-                            "Download evaluation template for saved recordings"
+                            passage_seconds = gr.Radio(
+                                [
+                                    (f"Standard · {PASSAGE_SECONDS}s", PASSAGE_SECONDS),
+                                    (f"Short · {SHORT_PASSAGE_SECONDS}s", SHORT_PASSAGE_SECONDS),
+                                ],
+                                value=PASSAGE_SECONDS,
+                                label="Transcript passage length",
+                            )
+                            cutoff = gr.Textbox(
+                                label="Confidence cutoff for Spoken content",
+                                placeholder="Optional · show all ranked results",
+                                max_lines=1,
+                            )
+                            gr.Markdown(
+                                "Leave blank to show ranked results. Use a cutoff calibrated for the same "
+                                "search settings and a comparable collection. The cutoff uses BM25 for "
+                                "Keyword, cosine similarity for Semantic and Hybrid, and the reranker score "
+                                "for Hybrid + reranker."
+                            )
+
+                    with dev_info:
+                        with gr.Accordion("Ranking details", open=True):
+                            search_status = gr.Textbox(
+                                label="Ranking and timings",
+                                interactive=False,
+                                elem_id="search-status",
+                            )
+                            results = gr.Dataframe(
+                                headers=[
+                                    "Rank",
+                                    "Recording",
+                                    "Mode",
+                                    "Likely type",
+                                    "Match start",
+                                    "Match end",
+                                    "Play start",
+                                    "Play end",
+                                    "Cosine similarity",
+                                    "BM25 score",
+                                    "Reranker score",
+                                    "Matched text",
+                                ],
+                                interactive=False,
+                            )
+                    with gr.Tab("Library", id="library", elem_id="page-library"):
+                        gr.Markdown("## Library")
+                        browser = gr.Column()
+                        with gr.Accordion("Recording tools and chapters", open=False) as tools:
+                            with gr.Row():
+                                active = gr.Dropdown(choices=choices(), label="Saved recording")
+                                refresh_button = gr.Button("Refresh library")
+                                process_button = gr.Button("Reprocess recording")
+                            stats = gr.Textbox(label="Source details", interactive=False)
+                            chapter_table = gr.Dataframe(
+                                headers=[
+                                    "Section",
+                                    "Start seconds",
+                                    "End seconds",
+                                    "Title",
+                                    "Likely type",
+                                    "Summary",
+                                    "Metadata source",
+                                ],
+                                datatype=["number", "number", "number", "str", "str", "str", "str"],
+                                interactive=False,
+                            )
+                            with gr.Accordion(
+                                "Recording transcript", open=False
+                            ) as transcript_panel:
+                                library_audio = gr.Audio(
+                                    label="Recording", elem_id="library-audio", type="filepath"
+                                )
+                                library_timeline = gr.HTML()
+                                library_transcript = gr.HTML()
+                            chapter_choice = gr.Dropdown(
+                                choices=[], label="Chapter to play or edit"
+                            )
+                            play_chapter = gr.Button("Play selected chapter")
+                            with gr.Accordion("Edit chapter titles and boundaries", open=False):
+                                title = gr.Textbox(label="Title")
+                                label = gr.Dropdown(
+                                    LABELS, value="Discussion", label="Section type"
+                                )
+                                with gr.Row():
+                                    start = gr.Number(label="Start seconds")
+                                    end = gr.Number(label="End seconds")
+                                save_chapter = gr.Button("Save chapter changes")
+                                split_time = gr.Number(
+                                    label="Split at seconds (snaps to transcript boundary)"
+                                )
+                                with gr.Row():
+                                    split = gr.Button("Split chapter")
+                                    merge = gr.Button("Merge with following chapter")
+                            with gr.Accordion("Correct transcript and reindex", open=False):
+                                gr.Markdown(
+                                    "Edit text and timestamps below. Saving rebuilds chapters and resets current chapter edits; previous index versions remain on disk."
+                                )
+                                transcript_editor = gr.Dataframe(
+                                    headers=["Start seconds", "End seconds", "Text"],
+                                    datatype=["number", "number", "str"],
+                                    type="array",
+                                    interactive=True,
+                                )
+                                save_transcript = gr.Button("Save corrections and rebuild index")
+                            with gr.Accordion("Download transcript and chapters", open=False):
+                                transcript_file = gr.File(
+                                    label="Timestamped transcript", interactive=False
+                                )
+                                chapters_file = gr.File(label="Chapters JSON", interactive=False)
+                        with gr.Accordion("Back up or restore the recording library", open=False):
+                            gr.Markdown(
+                                "A backup includes saved media, transcripts, indexes, chapters, and bookmarks. Restore works only into an empty library. "
+                                "Colab disks and ordinary Space disks are temporary; keep a backup or configure durable storage."
+                            )
+                            backup_button = gr.Button("Create portable library backup")
+                            backup_file = gr.File(
+                                label="Download library backup", interactive=False
+                            )
+                            restore_file = gr.File(
+                                label="Upload a library backup ZIP",
+                                type="filepath",
+                                file_types=[".zip"],
+                            )
+                            restore_button = gr.Button("Restore into empty library")
+                    with gr.Tab("Saved", id="bookmarks", elem_id="page-bookmarks"):
+                        gr.Markdown("## Saved moments")
+                        marks = gr.Dataframe(
+                            headers=["Recording", "Start", "End", "Note"], interactive=False
                         )
-                        template_file = gr.File(interactive=False)
-                        eval_file = gr.File(
-                            label="Import label JSON once", file_types=[".json"], type="filepath"
+                        mark_choice = gr.Dropdown(choices=[], label="Saved bookmark")
+                        with gr.Row():
+                            refresh_marks = gr.Button("Refresh bookmarks")
+                            play_mark = gr.Button("Play bookmark")
+                            delete_mark = gr.Button("Delete selected bookmark")
+                        confirm_mark = gr.Checkbox(label="Confirm bookmark deletion")
+                        marks_file = gr.File(label="Export bookmarks JSON", interactive=False)
+                    with gr.Tab("Insights", id="evaluation", elem_id="page-evaluation"):
+                        gr.Markdown("## Insights")
+
+                        def library_summary():
+                            sources = ENGINE.store.list()
+                            indexed = sum(bool(row["active_index"]) for row in sources)
+                            saved = len(ENGINE.store.bookmarks())
+                            return f"Indexed recordings **{indexed} / {len(sources)}** · Saved moments **{saved}**"
+
+                        overview = gr.Markdown()
+                        nav["evaluation"].click(library_summary, outputs=overview)
+                        insight_hint = gr.Markdown(
+                            "Enable Developer mode in Settings for local analytics and evaluation.",
+                            elem_id="insight-hint",
                         )
-                        import_label_button = gr.Button("Save labels from JSON")
-                    eval_methods = gr.CheckboxGroup(
-                        SEARCH_METHODS,
-                        value=["Keyword", "Hybrid + reranker"],
-                        label="Methods to compare",
-                    )
-                    force_eval = gr.Checkbox(
-                        value=False, label="Recompute even if a matching report is cached"
-                    )
-                    auto_eval = gr.Checkbox(
-                        value=False,
-                        label="Automatically evaluate after transcript or chapter edits (using Search-selected recordings)",
-                    )
-                    eval_button = gr.Button("Run saved evaluation over search-selected recordings")
-                    eval_table = gr.Dataframe(
-                        headers=[
-                            "Method",
-                            "Positive queries",
-                            "Absent queries",
-                            "Candidate Hit@20",
-                            "Hit@1",
-                            "Hit@3",
-                            "MRR@3",
-                            "Recall@5",
-                            "HitRate@5",
-                            "MRR@5",
-                            "NDCG@5",
-                            "Mean seconds",
-                            "P95 seconds",
-                            "Mean context coverage",
-                            "Mean first clip seconds",
-                            "Median search seconds",
-                            "Absent queries returning candidates",
-                        ],
-                        interactive=False,
-                    )
-                    eval_csv = gr.File(label="Per-query results CSV", interactive=False)
-                    eval_json = gr.File(label="Summary JSON", interactive=False)
-                analytics.panels(ENGINE.store, active)
-                with gr.Accordion("Local event data", open=False):
-                    gr.Markdown(
-                        "Interaction counts stay in this library. No query text or transcript is recorded in events."
-                    )
-                    data_file = gr.File(label="Event export", interactive=False)
-                    gr.Button("Export events").click(
-                        lambda: events.export(ENGINE.store), outputs=data_file
-                    )
-                    confirm_clear = gr.Checkbox(
-                        label="Clear local interaction history for all sessions"
-                    )
-                    gr.Button("Clear events").click(
-                        lambda yes: events.clear(ENGINE.store, yes), confirm_clear, status
-                    )
+                        with gr.Column(visible=False) as dev_eval:
+                            analytics.panels(ENGINE.store, active)
+                            with gr.Accordion("Offline retrieval evaluation", open=False):
+                                gr.Markdown(
+                                    "Answer labels are saved in your recording library; JSON is optional. "
+                                    "For the matching full MIT Lecture 01 filename/duration, official caption-based labels are preloaded. "
+                                    "Select a recording in Library, then load or edit its labels below. "
+                                    "The app cannot know correct answers from its own predictions. "
+                                    "Evaluation compares warm-query retrieval; it does not measure first-load or transcription time. "
+                                    "Positive hits require overlap covering 25% of the shorter target/match interval. "
+                                    "The benchmark runner compares passage settings and tunes confidence cutoffs on separate development recordings."
+                                )
+                                load_labels = gr.Button(
+                                    "Load labels for selected library recording"
+                                )
+                                label_editor = gr.Dataframe(
+                                    headers=[
+                                        "Query",
+                                        "Present",
+                                        "Expected start seconds",
+                                        "Expected end seconds",
+                                        "Label source",
+                                        "Reviewed",
+                                    ],
+                                    datatype=["str", "bool", "number", "number", "str", "bool"],
+                                    type="array",
+                                    interactive=True,
+                                )
+                                save_label_button = gr.Button("Save answer labels")
+                                with gr.Accordion("Optional JSON import/export", open=False):
+                                    template_button = gr.Button(
+                                        "Download evaluation template for saved recordings"
+                                    )
+                                    template_file = gr.File(interactive=False)
+                                    eval_file = gr.File(
+                                        label="Import label JSON once",
+                                        file_types=[".json"],
+                                        type="filepath",
+                                    )
+                                    import_label_button = gr.Button("Save labels from JSON")
+                                eval_methods = gr.CheckboxGroup(
+                                    SEARCH_METHODS,
+                                    value=["Keyword", "Hybrid + reranker"],
+                                    label="Methods to compare",
+                                )
+                                force_eval = gr.Checkbox(
+                                    value=False,
+                                    label="Recompute even if a matching report is cached",
+                                )
+                                auto_eval = gr.Checkbox(
+                                    value=False,
+                                    label="Automatically evaluate after transcript or chapter edits (using Search-selected recordings)",
+                                )
+                                eval_button = gr.Button(
+                                    "Run saved evaluation over search-selected recordings"
+                                )
+                                eval_table = gr.Dataframe(
+                                    headers=[
+                                        "Method",
+                                        "Positive queries",
+                                        "Absent queries",
+                                        "Candidate Hit@20",
+                                        "Hit@1",
+                                        "Hit@3",
+                                        "MRR@3",
+                                        "Recall@5",
+                                        "HitRate@5",
+                                        "MRR@5",
+                                        "NDCG@5",
+                                        "Mean seconds",
+                                        "P95 seconds",
+                                        "Mean context coverage",
+                                        "Mean first clip seconds",
+                                        "Median search seconds",
+                                        "Absent queries returning candidates",
+                                    ],
+                                    interactive=False,
+                                )
+                                eval_csv = gr.File(label="Per-query results CSV", interactive=False)
+                                eval_json = gr.File(label="Summary JSON", interactive=False)
+                            with gr.Accordion("Local event data", open=False):
+                                gr.Markdown(
+                                    "Interaction counts stay in this library. No query text or transcript is recorded in events."
+                                )
+                                data_file = gr.File(label="Event export", interactive=False)
+                                gr.Button("Export events").click(
+                                    lambda: events.export(ENGINE.store), outputs=data_file
+                                )
+                                confirm_clear = gr.Checkbox(
+                                    label="Clear local interaction history for all sessions"
+                                )
+                                gr.Button("Clear events").click(
+                                    lambda yes: events.clear(ENGINE.store, yes),
+                                    confirm_clear,
+                                    status,
+                                )
         browse = [
             chapter_table,
             chapter_choice,
             transcript_editor,
             transcript_file,
             chapters_file,
-            full_audio,
-            synced,
-            timeline,
+            library_audio,
+            library_transcript,
+            library_timeline,
             stats,
         ]
         with browser:
-            source_cards(ENGINE, active, scope, tabs, playback, view, browse, refresh, status)
+            source_cards(
+                ENGINE,
+                active,
+                scope,
+                tabs,
+                transcript_panel,
+                view,
+                browse,
+                refresh,
+                status,
+                tools,
+                recent,
+            )
         play_outputs = [
             clip_video,
             clip,
@@ -1150,8 +1281,8 @@ def build_demo():
             bookmark_start,
             bookmark_end,
         ]
-        result_outputs = [result_video, result_audio, result_card, *play_outputs, selected_context]
-        for player in [result_video, result_audio, clip_video, clip]:
+        result_outputs = [*play_outputs, selected_context]
+        for player in [clip_video, clip]:
             player.play(lambda ctx: events.played(ENGINE.store, ctx), selected_context, queue=False)
 
         bookmark_recording.change(
@@ -1171,10 +1302,10 @@ def build_demo():
                 status,
                 shared,
             )
-        add_source.click(lambda: gr.Tabs(selected="library"), outputs=tabs, queue=False)
+
         refresh_button.click(refresh, [], [active, scope, *browse], **shared)
         demo.load(refresh, [], [active, scope, *browse], **shared)
-        import_job.then(refresh, [], [active, scope, *browse], **shared)
+
         active.input(view, [active], browse, **shared)
         refresh_suggestions(
             process_button.click(process_selected, [active, generated], [*browse, status], **shared)
@@ -1199,11 +1330,11 @@ def build_demo():
         ]
 
         def show_playback():
-            return gr.Tabs(selected="search"), gr.update(open=True), None
+            return gr.Tabs(selected="search"), gr.update(visible=True), None
 
         play_chapter.click(play_section, [active, chapter_choice], play_outputs, **shared).success(
             show_playback, outputs=[tabs, playback, selected_context]
-        )
+        ).success(None, js="()=>window.ftmPlay()")
         search_inputs = [
             query,
             scope,
@@ -1224,7 +1355,7 @@ def build_demo():
             result_choice,
             search_status,
             *result_outputs,
-            matches,
+            playback,
             match_status,
             history,
             related_state,
@@ -1232,27 +1363,167 @@ def build_demo():
             *related_buttons,
         ]
 
-        gr.on([search_button.click, query.submit], search, search_inputs, search_outputs, **shared)
-        for origin, controls, items in [
-            ("suggested", suggestion_buttons, suggestion_state),
-            ("related", related_buttons, related_state),
+        workspace.discovery(
+            ENGINE.store, listing, filter_sources, scope, tabs, recent, gallery, query
+        )
+        import_outputs = [tabs, *importer.fields]
+        for button, kind in [
+            (add_source, "Paste URL"),
+            (paste, "Paste URL"),
+            (upload_shortcut, "Upload file"),
+            (drop, "Upload file"),
+            (try_demo, "Try a demo"),
         ]:
-            origin_state = gr.State(origin)
-            for i, button in enumerate(controls):
+            button.click(
+                lambda k=kind: importer.open(k), outputs=import_outputs, show_progress="hidden"
+            )
+
+        def clear_search():
+            return (
+                [],
+                gr.update(visible=False),
+                "",
+                gr.update(visible=False),
+                None,
+                [],
+                "",
+                gr.update(visible=True),
+            )
+
+        clear_outputs = [
+            hits,
+            playback,
+            match_status,
+            related_panel,
+            selected_context,
+            results,
+            search_status,
+            discovery,
+        ]
+
+        for name, button in nav.items():
+            if name == "search":
                 button.click(
-                    lambda rows, n=i: (
-                        rows[n]["question"],
-                        "Spoken content",
-                        dict(
-                            recording_id=rows[n]["recording_id"],
-                            suggestion_id=rows[n]["passage_id"],
-                            impression_id=rows[n].get("impression_id"),
-                        ),
-                    ),
-                    items,
-                    [query, mode, clicked],
-                    queue=False,
-                ).success(search, [*search_inputs, origin_state, clicked], search_outputs, **shared)
+                    lambda: (gr.Tabs(selected="search"), "", *clear_search()),
+                    outputs=[tabs, query, *clear_outputs],
+                    **shared,
+                )
+            else:
+                button.click(
+                    lambda key=name: gr.Tabs(selected=key), outputs=tabs, show_progress="hidden"
+                )
+        importer.close.click(lambda: gr.Tabs(selected="search"), outputs=tabs, queue=False)
+        nav["bookmarks"].click(bookmarks_view, outputs=[marks, mark_choice, marks_file])
+        developer.change(
+            lambda on: [*[gr.update(visible=on) for _ in range(3)], gr.update(visible=not on)],
+            developer,
+            [dev_settings, dev_info, dev_eval, insight_hint],
+            queue=False,
+        )
+        all_sources.click(
+            lambda: ([v for _, v in choices()], gr.Tabs(selected="search"), ""),
+            outputs=[scope, tabs, query],
+            **shared,
+        )
+
+        def header(ids):
+            options = dict((rid, title) for title, rid in choices())
+            label = workspace.scope_label(options, ids)
+            return f'<div class="crumb">{html.escape(label)}</div>', gr.update(visible=not options)
+
+        scope.change(header, scope, [location, welcome], show_progress="hidden")
+        if demo_id:
+            scope.change(
+                lambda ids: gr.update(visible=demo_id in (ids or [])), scope, example_panel
+            )
+
+        scope.change(clear_search, outputs=clear_outputs, show_progress="hidden", **shared)
+
+        def finish(ids, seen):
+            if not ids:
+                return [gr.skip()] * (len(browse) + 5)
+            options = choices()
+            last = ids[-1]
+            gr.Info("Ready to search")
+            return (
+                gr.update(choices=options, value=last),
+                gr.update(choices=options, value=list(dict.fromkeys(ids))),
+                *view(last),
+                gr.Tabs(selected="search"),
+                "",
+                workspace.remember(seen, last),
+            )
+
+        importer.job.success(
+            finish,
+            [importer.imported, recent],
+            [active, scope, *browse, tabs, query, recent],
+            **shared,
+        ).success(None, js="()=>window.ftmFocus()")
+
+        with topics:
+
+            @gr.render(
+                concurrency_limit=1,
+                concurrency_id="workspace-render",
+                inputs=[history, show_history],
+                show_progress="hidden",
+            )
+            def recent_topics(values, enabled):
+                if enabled and values:
+                    gr.Markdown("### Recent searches")
+                    for text in list(dict.fromkeys(reversed(values)))[:4]:
+                        gr.Button(text, elem_classes="example-button").click(
+                            lambda q=text: q, outputs=query, queue=False
+                        ).success(None, js="()=>window.ftmFocus()")
+
+        def submit(evt: gr.EventData, *values):
+            args = list(values[:-2])
+            text = args[0].strip()
+            try:
+                source, item = workspace.suggestion_click(evt.target.elem_id, *values[-2:])
+            except ValueError as exc:
+                raise gr.Error(str(exc)) from exc
+            if item is None and workspace.is_link(text):
+                updates = list(importer.open("Paste URL", text))
+                updates[3:8] = preview_links(ENGINE, text, None, None)
+                return dict(zip(import_outputs, updates))
+            clicked = None
+            if item:
+                args[0] = item["question"]
+                args[2] = "Spoken content"
+                clicked = dict(
+                    recording_id=item["recording_id"],
+                    suggestion_id=item["passage_id"],
+                    impression_id=item.get("impression_id"),
+                )
+            if not args[0].strip():
+                raise gr.Error("Enter a question or paste a link.")
+            if not args[1]:
+                raise gr.Error("Add a source or select a recording first.")
+            response = search(*args, query_source=source, clicked=clicked)
+            out = dict(zip(search_outputs, response))
+            out[discovery] = gr.update(visible=False)
+            if item:
+                out.update({query: args[0], mode: args[2]})
+            return out
+
+        triggers = [
+            search_button.click,
+            query.submit,
+            *[b.click for b in suggestion_buttons + related_buttons],
+        ]
+        submission = gr.on(
+            triggers,
+            submit,
+            [*search_inputs, suggestion_state, related_state],
+            [*search_outputs, discovery, query, mode, *import_outputs],
+            trigger_mode="once",
+            show_progress="minimal",
+            show_progress_on=[match_status],
+            **shared,
+        )
+        submission.then(None, js="()=>window.ftmDone()")
         for button, question in examples:
             button.click(
                 lambda q=question: (
@@ -1266,8 +1537,23 @@ def build_demo():
                 ),
                 [],
                 [query, scope, mode, strategy, padding, passage_seconds, cutoff],
-                queue=False,
-            ).then(search, search_inputs, search_outputs, **shared)
+                **shared,
+            ).success(
+                None, js="()=>setTimeout(()=>document.querySelector('#find-button').click(),200)"
+            )
+        for action, step in [(back, -1), (forward, 1)]:
+
+            def move(rows, ctx, direction=step):
+                if not rows or not ctx:
+                    raise gr.Error("Search first to browse moments.")
+                i, _ = result_ui.selected(rows, ctx["result_id"])
+                pos = (i + direction) % len(rows)
+                result = open_result(str(pos), rows)
+                events.record(ENGINE.store, "result_selected", rows[pos]["context"])
+                return str(pos), *result
+
+            action.click(move, [hits, selected_context], [result_choice, *result_outputs], **shared)
+        collapse.click(lambda: gr.update(visible=False), outputs=playback, queue=False)
         result_choice.input(open_result, [result_choice, hits], result_outputs, **shared)
         save_mark.click(
             save_bookmark,
@@ -1277,11 +1563,18 @@ def build_demo():
         )
         refresh_marks.click(bookmarks_view, [], [marks, mark_choice, marks_file], **shared)
         delete_mark.click(
-            delete_bookmark, [mark_choice], [marks, mark_choice, marks_file, status], **shared
+            lambda mid, yes: (
+                (*delete_bookmark(mid), False)
+                if yes
+                else (*[gr.skip()] * 3, "Confirm deletion first.", False)
+            ),
+            [mark_choice, confirm_mark],
+            [marks, mark_choice, marks_file, status, confirm_mark],
+            **shared,
         )
         play_mark.click(play_bookmark, [mark_choice], play_outputs, **shared).success(
             show_playback, outputs=[tabs, playback, selected_context]
-        )
+        ).success(None, js="()=>window.ftmPlay()")
         template_button.click(evaluation_template, [], [template_file], **shared)
         load_labels.click(labels_view, [active], [label_editor], **shared)
         save_label_button.click(
