@@ -23,53 +23,66 @@ def selected(rows, key):
     raise ValueError("That search has changed. Choose a current result.")
 
 
+def explanation(item):
+    """Explain only signals used by the effective ranking method."""
+    if item["mode"] == "Sound":
+        return "Audio similarity compares your description with the sound in this window."
+    method = item["context"]["effective_ranking_method"]
+    if method == "Keyword":
+        return "Keyword ranking uses the frequency and rarity of your search terms."
+    if method == "Semantic":
+        return "Semantic ranking compares the meaning of your query with the transcript."
+    text = "Hybrid ranking combines keyword matches with similarity in meaning."
+    if method == "Hybrid + reranker" and "rerank_score" in item:
+        text += " A cross-encoder also scored this passage together with your question."
+    return text
+
+
 def cards(store, hits, open_result, result_outputs, choice, playback, status, shared):
-    @gr.render(inputs=hits)
+    @gr.render(concurrency_limit=1, concurrency_id="workspace-render", inputs=hits)
     def show(rows):
         for i, item in enumerate(rows):
             key = item["result_id"]
-            with gr.Column(elem_classes=["result-card"] + (["first"] if not i else []), key=key):
+            with gr.Column(elem_classes=["result-card"], elem_id="hit-" + key, key=key):
+                heading = item.get("chapter_title") or item.get("section_type") or item["title"]
                 gr.HTML(
-                    f"<h3>{i + 1} · {escape(item['title'])}</h3><small>{item['interval']}</small><p>{item['excerpt']}</p>"
+                    f'<div class="result-title"><span>{i + 1:02}</span><h3>{escape(heading)}</h3></div><small>{escape(item["title"])} · {escape(item["interval"])}</small><p>{item["excerpt"]}</p>',
+                    padding=False,
                 )
 
                 def choose(current, uid=key):
                     index, row = selected(current, uid)
                     result = open_result(str(index), current)
                     record(store, "result_selected", row["context"])
-                    return str(index), *result
+                    return str(index), *result, gr.update(visible=True)
 
-                with gr.Row():
-                    play = gr.Button("Play clip", visible=item["playable"], size="sm")
-                    play.click(choose, hits, [choice, *result_outputs], **shared).success(
-                        None,
-                        js="""()=>{
-                          const play = (tries) => {
-                            const entry = window.momentPlayer?.('#result-video,#result-audio');
-                            const el = entry?.player;
-                            if (!el && tries) return setTimeout(()=>play(tries-1),100);
-                            if (!el) return;
-                            entry.box.scrollIntoView({block:'center'});
-                            el.currentTime=0;
-                            el.play().catch(()=>{});
-                          };
-                          setTimeout(()=>play(40),150);
-                        }""",
+                outputs = [choice, *result_outputs, playback]
+                with gr.Row(elem_classes="card-actions"):
+                    gr.Button(
+                        "Play moment",
+                        visible=item["playable"],
+                        size="sm",
+                        elem_classes="play-moment",
+                    ).click(choose, hits, outputs, **shared).success(
+                        None, js="()=>window.ftmPlay()"
                     )
-                    gr.Button("View transcript", size="sm").click(
-                        choose, hits, [choice, *result_outputs], **shared
-                    ).success(lambda: gr.update(open=True), outputs=playback, scroll_to_output=True)
+                    gr.Button("View transcript", size="sm", elem_classes="see-text").click(
+                        choose, hits, outputs, **shared
+                    ).success(None, js="()=>window.ftmReveal()")
 
                     def save(current, uid=key):
                         _, row = selected(current, uid)
                         store.bookmark(row["recording_id"], row["play_start"], row["play_end"], "")
                         record(store, "clip_bookmarked", row["context"])
-                        return "Bookmark saved."
+                        gr.Info("Bookmark saved")
+                        return ""
 
                     gr.Button("Bookmark", size="sm", visible=item["playable"]).click(
                         save, hits, status
                     )
-                with gr.Row():
+                with gr.Accordion("Why this result?", open=False):
+                    gr.Markdown(explanation(item))
+                with gr.Row(elem_classes="feedback"):
                     for label, code in [
                         ("Relevant", "relevant"),
                         ("Irrelevant", "irrelevant"),
@@ -81,7 +94,8 @@ def cards(store, hits, open_result, result_outputs, choice, playback, status, sh
                             ok = record(
                                 store, "relevance_feedback", row["context"], feedback_type=value
                             )
-                            return "Feedback saved." if ok else "Feedback unavailable."
+                            gr.Info("Feedback saved" if ok else "Feedback unavailable")
+                            return ""
 
                         gr.Button(
                             label,

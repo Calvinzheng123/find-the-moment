@@ -9,6 +9,10 @@ import numpy as np
 from .core import LABELS
 
 
+class MissingJSON(ValueError):
+    """Generation completed without a JSON object."""
+
+
 class Models:
     def __init__(self):
         self.embedding = None
@@ -129,7 +133,7 @@ class Models:
             raise ValueError("Reranker produced invalid scores.")
         return values
 
-    def generate_json(self, text, instruction, local_only=False):
+    def generate_text(self, text, instruction, local_only=False, *, stats=None):
         import torch
 
         if self.generator is None:
@@ -154,6 +158,9 @@ class Models:
         formatted = self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
+        if stats is not None:
+            stats["input_tokens"] = len(self.tokenizer(formatted)["input_ids"])
+            stats["truncated"] = len(text) > 6000 or stats["input_tokens"] > 2048
         inputs = self.tokenizer(formatted, return_tensors="pt", truncation=True, max_length=2048)
         with torch.inference_mode():
             output = self.generator.generate(
@@ -165,9 +172,15 @@ class Models:
         response = self.tokenizer.decode(
             output[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True
         )
+        if stats is not None:
+            stats["output_tokens"] = int(output.shape[1] - inputs["input_ids"].shape[1])
+        return response.strip()
+
+    def generate_json(self, text, instruction, local_only=False, *, stats=None):
+        response = self.generate_text(text, instruction, local_only, stats=stats)
         match = re.search(r"\{.*\}", response, re.S)
         if not match:
-            raise ValueError("Title model returned invalid JSON.")
+            raise MissingJSON("Model returned no JSON object.")
         return json.loads(match.group())
 
     def describe(self, text):

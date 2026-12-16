@@ -4,7 +4,9 @@ import io
 import logging
 import tempfile
 import traceback
+from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 
 import gradio as gr
 from PIL import Image
@@ -15,6 +17,7 @@ from .importer import MEDIA, TEXT, canonical, clock, import_one, origin, preview
 from .media import YoutubeUnavailable
 from .recommendations import cached, schedule
 from .remote import fetch
+from .workspace import duration_label
 
 
 def bound(value, default=None):
@@ -42,6 +45,26 @@ def preview_row(store, url, meta, start, end, episode=None):
         status,
         ", ".join(meta.get("captions", {})) or "Unknown",
     ]
+
+
+def preview_html(rows):
+    blocks = []
+    for row in rows:
+        title, kind, creator, seconds, status, captions = [
+            escape(str(v)) if v is not None else "" for v in row
+        ]
+        meta = " · ".join(
+            x
+            for x in (kind, creator, duration_label(float(seconds)) if seconds else "", status)
+            if x
+        )
+        cap = (
+            f"<small>Captions · {captions}</small>"
+            if captions and (captions != "Unknown" or kind == "YouTube")
+            else ""
+        )
+        blocks.append(f'<div class="preview-card"><h3>{title}</h3><p>{meta}</p>{cap}</div>')
+    return "".join(blocks)
 
 
 def preview_links(engine, links, start, end):
@@ -79,7 +102,7 @@ def preview_links(engine, links, start, end):
                 [f"Link {number} unavailable", "Check URL or upload a file", None, None, None, None]
             )
     return (
-        rows,
+        preview_html(rows),
         state,
         gr.update(choices=episodes, value=None, visible=bool(episodes)),
         gr.update(choices=captions, value="Whisper", visible=len(captions) > 1),
@@ -88,30 +111,45 @@ def preview_links(engine, links, start, end):
 
 
 def source_panel(engine, identity):
-    with gr.Accordion("Add source", open=True):
+    with gr.Column(elem_id="import-panel"):
+        with gr.Row():
+            gr.Markdown("## Add source")
+            close = gr.Button("Close", elem_id="close-preview", scale=0, min_width=76)
         kind = gr.Radio(
             ["Paste URL", "Upload file", "Import transcript", "Try a demo"],
             value="Paste URL",
             label="Source",
+            show_label=False,
+            elem_id="import-kind",
         )
         with gr.Column() as link_box:
             links = gr.Textbox(
                 label="Public links · up to 10, one per line",
+                elem_id="link-entry",
+                lines=1,
                 placeholder="YouTube, direct media, transcript or podcast RSS",
             )
             inspect_button = gr.Button("Preview links")
-            details = gr.Dataframe(
-                headers=["Title", "Type", "Creator", "Seconds", "Library", "Captions"],
-                interactive=False,
-                wrap=True,
-            )
-            thumbnail = gr.Image(visible=False, interactive=False, label="Preview")
+            with gr.Row():
+                thumbnail = gr.Image(
+                    visible=False,
+                    interactive=False,
+                    show_label=False,
+                    show_download_button=False,
+                    show_fullscreen_button=False,
+                    height=110,
+                    min_width=140,
+                    scale=1,
+                )
+                details = gr.HTML(elem_id="preview-details")
             episode = gr.Dropdown(label="Episode", visible=False)
             captions = gr.Dropdown(
                 choices=["Whisper"], value="Whisper", visible=False, label="Transcription"
             )
             metadata = gr.State({})
-        upload = gr.File(label="Audio or video", file_types=sorted(MEDIA), visible=False)
+        upload = gr.File(
+            elem_id="media-upload", label="Audio or video", file_types=sorted(MEDIA), visible=False
+        )
         transcript = gr.File(label="UTF-8 transcript", file_types=sorted(TEXT), visible=False)
         with gr.Column(visible=False) as demo_panel:
             demo = gr.Dropdown(list(CATALOG), value=next(iter(CATALOG)), label="Original sample")
@@ -136,24 +174,31 @@ def source_panel(engine, identity):
                 end = gr.Textbox(label="End · blank for full length", placeholder="mm:ss")
             generated = gr.Checkbox(label="Generate chapter titles and summaries (slower)")
         with gr.Row():
-            submit = gr.Button("Import sources", variant="primary")
-            retry = gr.Button("Retry import")
-            cancel = gr.Button("Cancel remaining")
-        report = gr.Textbox(label="Import status", interactive=False)
+            submit = gr.Button("Import and explore", variant="primary", elem_id="import-submit")
+            cancel = gr.Button("Cancel remaining", visible=False)
+        report = gr.Textbox(label="Import status", interactive=False, visible=False)
+        imported = gr.State([])
 
         def episode_details(state, selection, start, end):
-            if selection is None or len(state) != 1:
+            if len(state) != 1:
                 return gr.skip()
             url, meta = next(iter(state.items()))
             try:
-                return [preview_row(engine.store, url, meta, start, end, selection)]
+                return preview_html([preview_row(engine.store, url, meta, start, end, selection)])
             except Exception:
                 raise gr.Error("Check the selected episode and excerpt times.") from None
 
-        episode.input(episode_details, [metadata, episode, start, end], details)
+        gr.on(
+            [episode.input, start.blur, end.blur],
+            episode_details,
+            [metadata, episode, start, end],
+            details,
+            trigger_mode="always_last",
+            show_progress="hidden",
+        )
         links.input(
             lambda: (
-                [],
+                "",
                 {},
                 gr.update(value=None, visible=False),
                 gr.update(value="Whisper", visible=False),
@@ -188,9 +233,14 @@ def source_panel(engine, identity):
         if not 1 <= len(jobs) <= 10:
             raise gr.Error("Enter 1–10 links.")
         reports = []
+        completed = []
         for n, link in enumerate(jobs, 1):
             record(engine.store, "source_import_started", identity)
-            yield "\n".join(reports + [f"{n}. Preparing source…"])
+            yield (
+                gr.update(value="\n".join(reports + [f"{n}. Preparing source…"]), visible=True),
+                [],
+                gr.update(visible=len(jobs) > 1),
+            )
             try:
                 with tempfile.TemporaryDirectory() as folder:
                     path = None
@@ -223,6 +273,7 @@ def source_panel(engine, identity):
                         progress,
                         info,
                     )
+                    completed.append(rid)
                     record(engine.store, "source_import_completed", identity, recording_id=rid)
                     if status == "Ready" or not cached(engine.store, rid):
                         status += " · " + schedule(engine, rid)
@@ -242,10 +293,14 @@ def source_panel(engine, identity):
                 }:
                     reason = str(exc)
                 reports.append(f"{n}. Failed ({type(exc).__name__}). {reason}")
-            yield "\n".join(reports)
+            yield (
+                gr.update(value="\n".join(reports), visible=True),
+                completed if n == len(jobs) else [],
+                gr.update(visible=n < len(jobs)),
+            )
 
     job = gr.on(
-        [submit.click, retry.click],
+        [submit.click],
         batch,
         [
             kind,
@@ -261,14 +316,39 @@ def source_panel(engine, identity):
             captions,
             identity,
         ],
-        report,
+        [report, imported, cancel],
         concurrency_limit=1,
         concurrency_id="imports",
     )
     cancel.click(
-        lambda: "Canceled remaining items. An active step may finish.",
-        outputs=report,
+        lambda: ("Canceled remaining items. An active step may finish.", gr.update(visible=False)),
+        outputs=[report, cancel],
         cancels=[job],
         queue=False,
     )
-    return job, generated
+
+    def open_source(source="Paste URL", text=""):
+        return (
+            gr.Tabs(selected="import"),
+            source,
+            text,
+            "",
+            {},
+            gr.update(choices=[], value=None, visible=False),
+            gr.update(choices=["Whisper"], value="Whisper", visible=False),
+            gr.update(value=None, visible=False),
+            gr.update(value="", visible=False),
+            "",
+            "",
+        )
+
+    return SimpleNamespace(
+        job=job,
+        generated=generated,
+        imported=imported,
+        close=close,
+        open=open_source,
+        fields=[kind, links, details, metadata, episode, captions, thumbnail, report, start, end],
+        preview=[details, metadata, episode, captions, thumbnail],
+        links=links,
+    )

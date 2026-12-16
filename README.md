@@ -22,7 +22,7 @@ The current implementation uses CUDA for embeddings when available. Transcriptio
 
 ## Explore the library
 
-Open **Search → + Add source → Try a demo**. Inspect the supplied questions and evidence without loading models. Click **Import sources**, then **Search this source**. Search becomes available when indexing finishes. Accept a generated question or type one of these queries.
+On [Home](docs/workspace.md), open **Add source → Try a demo**. Inspect the supplied questions and evidence without loading models. Click **Import and explore**. Home selects the indexed source automatically. Search becomes available when indexing finishes. Accept a generated question or type one of these queries.
 
 | Original sample | Try this | Evidence to check |
 | --- | --- | --- |
@@ -34,15 +34,15 @@ Open **Search → + Add source → Try a demo**. Inspect the supplied questions 
 
 The first four are original untimed transcripts. The last is synthesized locally. These Find the Moment examples are provided under CC0 1.0. To extend [the catalog](find_the_moment/data/demos.json), add a title, lines and pairs of questions and zero-based line numbers. For real media, import an authorized file or link and preserve its attribution and license. The separate MIT example below provides playable lecture audio.
 
-For your own sources, use **Library → Add source**. Paste up to ten public links, one per line. **Preview links** shows available metadata. Preview a single RSS feed to choose an episode or a supported YouTube video to select an available caption track. Direct media, local uploads and UTF-8 TXT, VTT and SRT files are supported. Set optional media bounds before import. **Cancel remaining** can leave the active item running. Retry failed imports using the same input. Existing indexes are reused.
+For your own sources, use **Add source** in the sidebar. Paste up to ten public links, one per line. **Preview links** shows available metadata. Preview a single RSS feed to choose an episode or a supported YouTube video to select an available caption track. Direct media, local uploads and UTF-8 TXT, VTT and SRT files are supported. Set optional media bounds before import. **Cancel remaining** can leave the active item running. Retry failed imports using the same input. Existing indexes are reused.
 
-Use the source cards to filter, rename, select several sources or regenerate questions. In **Search**, generated and related questions run ordinary searches. **Evaluation** separates labeled tests, recommendation checks, local interactions and timings. You can export or clear local events there. See the [architecture](docs/architecture.md), [recommendation walkthrough](docs/recommendations.md), [event definitions](docs/event_tracking.md), [experiment design](docs/experimentation.md) and [phase review](docs/implementation_plan.md).
+Use the source cards to filter, rename, select several sources or regenerate questions. On **Home**, generated and related questions run ordinary searches. Enable **Settings → Developer mode** to open diagnostics in **Insights**. This separates labeled tests, recommendation checks, local interactions and timings. You can export or clear local events there. See the [architecture](docs/architecture.md), [recommendation walkthrough](docs/recommendations.md), [event definitions](docs/event_tracking.md), [experiment design](docs/experimentation.md) and [phase review](docs/implementation_plan.md).
 
 For local controls, leave CONFIDENCE_SUGGESTIONS_FLAG_NAME blank and set FTM_SHOW_SUGGESTIONS to true or false. Set FTM_GENERATE_QUESTIONS=0 to use extractive questions only. Generated suggestions reuse cached Qwen weights. Indexing and search still need their respective models. For offline operation set FTM_EMBEDDING_REVISION to a complete locally cached revision of the embedding model and use HF_HUB_OFFLINE=1. Keep the same model revision across indexing and querying.
 
 ### Try a public podcast
 
-In **Library → Paste URL**, paste the [RSS feed](https://www.nasa.gov/feeds/podcasts/houston-we-have-a-podcast) linked from [NASA’s Houston We Have a Podcast](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/).
+In **Add source → Paste URL**, paste the [RSS feed](https://www.nasa.gov/feeds/podcasts/houston-we-have-a-podcast) linked from [NASA’s Houston We Have a Podcast](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/).
 
 ```text
 https://www.nasa.gov/feeds/podcasts/houston-we-have-a-podcast
@@ -50,8 +50,8 @@ https://www.nasa.gov/feeds/podcasts/houston-we-have-a-podcast
 
 1. Open **Optional excerpt and chapter settings** and set End to `0:35` for a quick playback check. Excerpts limit processing, but the app still downloads the media file.
 2. Click **Preview links**. Pick one episode. The preview updates to show its title, available duration and whether that interval is saved.
-3. Click **Import sources**, then **Search this source**. Search for a phrase from the introduction and press **Play clip**. Try a longer excerpt for more question candidates.
-4. Leave **Advanced Settings → Confidence cutoff** empty to see all ranked results. An explicit zero can suppress negative reranker scores.
+3. Click **Import and explore**. Home selects the indexed source automatically. Search for a phrase from the introduction and press **Play moment**. Try a longer excerpt for more question candidates.
+4. Leave **Settings → Developer mode → Confidence cutoff** empty to see all ranked results. An explicit zero can suppress negative reranker scores.
 
 ## Try a five-minute demo
 
@@ -68,9 +68,9 @@ Fall 2024, Lecture 1](https://ocw.mit.edu/courses/6-7960-deep-learning-fall-2024
 The first run needs FFmpeg, network access and the usual transcription and embedding models.
 Later runs reuse the saved index. Restart Gradio after adding the sample.
 
-Under **Search**, click a question to run it. Each button selects the excerpt,
+On **Home**, click one of the MIT examples below. Each button selects the excerpt,
 keeps your speech ranking, and uses standard passages with 15 seconds of extra
-context. Press play on the result, then open **Playback, timeline and transcript** to follow the transcript.
+context. Choose **Play moment** to follow the synchronized transcript.
 
 | Question | What to listen for | Approximate answer |
 | --- | --- | --- |
@@ -79,12 +79,12 @@ context. Press play on the result, then open **Playback, timeline and transcript
 | Project pitfalls | Why a compute-heavy project may be impractical | 4:26–4:50 |
 
 To compare rankings, rerun the same question with **Hybrid** and **Hybrid + reranker**.
-Expand **Developer Details** to inspect the results. Both methods can
+Enable **Settings → Developer mode** to inspect **Ranking details** below the results. Both methods can
 return the same first clip. **Auto (Confidence)** shows the selected method and source.
 
 ## Play a search result
 
-Select your recordings in **Search** and submit a query. Use **Play clip** on any ranked card or **View transcript** to open the synchronized player in Search. Transcript-only sources show text without playback.
+Select your recordings in **Home → Sources** and submit a query. Use **Play moment** on any ranked card or **View transcript** to open the synchronized player. Transcript-only sources show text without playback.
 
 Each result shows **Match**, the interval that ranked for your query, and **Clip**, the interval the player uses after applying your playback strategy and extra context. New video uploads and direct video imports retain their original footage so FFmpeg can cut that interval into an MP4. Audio recordings, YouTube URL imports that save audio, and older library entries play the same interval as an audio clip. To get video clips from an older entry, import the original video file.
 
@@ -146,9 +146,9 @@ and **Resolution source** before interpreting the Boolean.
    `false` and `Hybrid`. The script loads neither Gradio nor ML models.
    It exits with status 1 on fallback. A fallback `true` tells you the local
    default was used and leaves the remote value unknown.
-4. Run `python app.py`. Under **Search → Advanced Settings**, select **Auto (Confidence)** and
+4. Run `python app.py`. Under **Settings → Developer mode → Speech ranking**, select **Auto (Confidence)** and
    run a **Spoken content** or **Both** search. Check the ranking and source
-   in **Developer Details**. Switch the rule to the `true` variant, publish,
+   in **Ranking details**. Switch the rule to the `true` variant, publish,
    and repeat the check and search. Expect **Hybrid + reranker**. Allow time
    for the running provider to sync (normally about 30 seconds).
    Disabling the rule can cause fallback instead of selecting `false`.
