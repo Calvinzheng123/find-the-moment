@@ -16,6 +16,17 @@ HEADER = """
 """
 
 CSS = """
+.timeline{position:relative}.timeline .playhead{position:absolute;height:32px;top:-4px;left:0;border-left:3px solid #f43f5e;pointer-events:none}
+.seek-match[aria-current="true"]{outline:3px solid var(--body-text-color)}
+.seek-match.saved{background:#99f6e4}
+.moment-track{height:14px;position:relative}.moment-track span{position:absolute;height:6px;background:#e69b32;border-radius:3px}
+.moment-track span.saved{top:7px;background:#0d9488}
+.transcript-row:focus-visible,.seek-match:focus-visible,.chapter-bar:focus-visible{outline:3px solid #14b8a6}
+
+.source-card,.result-card{border:1px solid var(--border-color-primary);border-radius:16px;padding:16px;background:var(--block-background-fill);gap:10px}
+.source-card h3,.result-card h3{margin:4px 0;font-size:17px;overflow-wrap:anywhere}
+.result-card.first{border-left:4px solid #0d9488}
+
 .gradio-container{width:100%!important;max-width:1060px!important;min-width:0!important;margin:auto;padding:22px 28px 40px!important}
 main.app{width:100%!important;min-width:0!important;padding:0!important;max-width:100%!important}
 #moment-banner .html-container{padding:0!important}
@@ -64,7 +75,7 @@ div.gradio-container{padding:12px!important}
 .transcript-row.match{border-left:4px solid #f59e0b}
 .chapter-bar{height:24px;border-radius:5px;background:#2563eb;border:0;cursor:pointer;min-width:2px}
 .timeline{display:flex;gap:2px;width:100%;margin:10px 0}
-.timeline-legend{font-size:12px;color:#64748b}
+.timeline-legend{font-size:12px;color:var(--body-text-color-subdued)}
 .seek-match{background:#f59e0b;color:#111;padding:5px;border-radius:6px;margin:3px;border:0;cursor:pointer}
 """
 
@@ -73,21 +84,33 @@ JS = """() => {
   window.__momentSync=true;
   let lastActive=null;
   const bound=new WeakSet();
-  const clipPlayers='#clip-player audio, #clip-video video';
-  const syncedPlayers='#recording-player audio, '+clipPlayers;
-  const players=syncedPlayers+', #result-video video, #result-audio audio';
+  // Gradio's waveform player can live inside an open shadow root.
+  function players(selector='#clip-player,#clip-video,#result-video,#result-audio,#recording-player'){
+    const media=[];
+    for(const box of document.querySelectorAll(selector)){
+      const add=root=>root.querySelectorAll('audio,video').forEach(player=>media.push({box,player}));
+      add(box);
+      box.querySelectorAll('*').forEach(child=>{if(child.shadowRoot)add(child.shadowRoot)});
+    }
+    return media;
+  }
+  window.momentPlayer=selector=>{
+    const entries=players(selector);
+    return entries.find(e=>e.player.currentSrc && e.player.readyState) || entries.find(e=>e.player.src);
+  };
   function attach(){
-    document.querySelectorAll(players).forEach(player=>{
+    players().forEach(({box,player})=>{
       if(bound.has(player))return;bound.add(player);
       player.addEventListener('play',()=>{
-        document.querySelectorAll(players).forEach(other=>{
+        players().forEach(({player:other})=>{
           if(other!==player)other.pause();
         });
       });
-      if(!player.matches(syncedPlayers))return;
       player.addEventListener('timeupdate',()=>{
-        const offset=player.matches(clipPlayers) ? Number(document.querySelector('#playback-offset')?.dataset.offset||0) : 0;
+        const offset=box.id!=='recording-player' ? Number(document.querySelector('#playback-offset')?.dataset.offset||0) : 0;
         const seconds=player.currentTime+offset;
+        const cursor=document.querySelector('.playhead');
+        if(cursor)cursor.style.left=Math.min(100,100*seconds/Number(cursor.dataset.duration))+'%';
         let active=null;
         document.querySelectorAll('.transcript-row').forEach(row=>{
           const yes=seconds>=Number(row.dataset.start)&&seconds<Number(row.dataset.end);
@@ -104,9 +127,13 @@ JS = """() => {
   document.addEventListener('click',event=>{
     const button=event.target.closest('[data-recording-seek]');
     if(!button)return;
-    const audio=document.querySelector('#recording-player audio');
+    attach();
+    const audio=window.momentPlayer('#recording-player')?.player;
     if(!audio)return;
     const seek=Number(button.dataset.recordingSeek);
+    if(button.matches('.seek-match')){
+      document.querySelectorAll('.seek-match').forEach(b=>b.setAttribute('aria-current',String(b===button)));
+    }
     const go=()=>{audio.currentTime=seek;audio.play().catch(()=>{});};
     if(audio.readyState)go();else audio.addEventListener('loadedmetadata',go,{once:true});
   });
@@ -115,9 +142,16 @@ JS = """() => {
 }"""
 
 
-def transcript_html(segments, hit=None):
+def transcript_html(segments, hit=None, playable=True):
     rows = []
     for segment in segments:
+        if not playable:
+            label = "" if segment["start"] is None else f"{segment['start']:.1f}s · "
+            text = html.escape(segment["text"])
+            if hit and segment["text"] in hit["text"]:
+                text = f"<mark>{text}</mark>"
+            rows.append(f"<p>{label}{text}</p>")
+            continue
         match = hit and segment["start"] < hit["end"] and segment["end"] > hit["start"]
         rows.append(
             f'<button type="button" class="transcript-row{" match" if match else ""}" '
@@ -129,7 +163,9 @@ def transcript_html(segments, hit=None):
     return '<div class="transcript-scroll">' + "".join(rows) + "</div>"
 
 
-def timeline_html(chapters, duration, hits=None):
+def timeline_html(chapters, duration, hits=None, bookmarks=(), selected=None):
+    if not duration:
+        return ""
     bars = []
     position = 0
     for chapter in chapters:
@@ -140,17 +176,33 @@ def timeline_html(chapters, duration, hits=None):
         )
         bars.append(
             f'<button type="button" class="chapter-bar" style="flex:{chapter["end"] - chapter["start"]}" '
-            f'title="{title}" data-recording-seek="{chapter["start"]}"></button>'
+            f'aria-label="{title}" title="{title}" data-recording-seek="{chapter["start"]}"></button>'
         )
         position = chapter["end"]
     if duration > position:
         bars.append(f'<div style="flex:{duration - position}"></div>')
-    matches = "".join(
-        f'<button type="button" class="seek-match" data-recording-seek="{p["start"]}">'
-        f"Match {i + 1}: {p['start']:.1f}s</button>"
-        for i, p in enumerate(hits or [])
-    )
+    markers = []
+    buttons = []
+    for label, items, style in [("Match", hits or [], ""), ("Bookmark", bookmarks, "saved")]:
+        for i, item in enumerate(items, 1):
+            start = item["start"]
+            preview = html.escape((item.get("text") or item.get("note") or label)[:180], quote=True)
+            current = "true" if item is selected else "false"
+            number = item.get("context", {}).get("result_rank", i)
+            caption = f"{label} {number} · {int(start) // 60}:{int(start) % 60:02}"
+            buttons.append(
+                f'<button type="button" class="seek-match {style}" title="{preview}" aria-label="{caption} {preview}" aria-current="{current}" data-recording-seek="{start}">{caption}</button>'
+            )
+            markers.append(
+                f'<span class="{style}" style="left:{100 * start / duration:.3f}%;width:{100 * (item["end"] - start) / duration:.3f}%"></span>'
+            )
     return (
-        '<div class="timeline-legend">Topic timeline · click a blue section to seek the full recording</div>'
-        '<div class="timeline">' + "".join(bars) + "</div>" + matches
+        '<div class="timeline-legend">Chapters · amber matches · teal bookmarks</div>'
+        + '<div class="timeline">'
+        + "".join(bars)
+        + f'<span class="playhead" data-duration="{duration}"></span></div>'
+        + '<div class="moment-track">'
+        + "".join(markers)
+        + "</div>"
+        + "".join(buttons)
     )

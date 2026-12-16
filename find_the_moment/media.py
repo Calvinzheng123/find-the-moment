@@ -1,21 +1,24 @@
 """Media acquisition and normalization; no model inference."""
 
-import ipaddress
+import io
+import logging
 import math
 import os
 import re
 import shutil
-import socket
 import subprocess
 import tempfile
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
 
-import requests
 import soundfile as sf
 import yt_dlp
+from yt_dlp.networking.common import Response
+
+from .remote import fetch, public_url
 
 SR = 16000
+# Exclude playlist demuxers that can open secondary files.
+INPUT_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,flac,ogg,aac,opus"
 MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS", "3600"))
 MAX_BYTES = int(os.getenv("MAX_UPLOAD_MB", "500")) * 1024 * 1024
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
@@ -29,114 +32,70 @@ def timestamp(seconds):
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
-def public_url(url):
-    """Reject local/private network destinations and non-web schemes."""
-    parsed = urlparse(url)
+def fetch_direct(url, directory, *, youtube=False):
+    path = Path(directory) / "download.media"
+    with path.open("wb") as out:
+        headers, _ = fetch(url, MAX_BYTES, output=out, youtube=youtube)
+    if "text/html" in headers.get("Content-Type", ""):
+        raise ValueError("Use a direct media file instead of a webpage.")
+    return str(path), "Linked recording", None
+
+
+class PublicYoutube(yt_dlp.YoutubeDL):
+    """Constrain extractor requests too. Only download a single progressive stream."""
+
+    def urlopen(self, req):
+        if isinstance(req, str):
+            req = yt_dlp.networking.Request(req)
+        headers, body = fetch(
+            req.url,
+            8 * 1024**2,
+            method=req.method,
+            data=req.data,
+            headers=req.headers,
+            youtube=True,
+        )
+        return Response(io.BytesIO(body), req.url, headers)
+
+
+class YoutubeUnavailable(ValueError):
+    """A public-facing explanation without extractor request details."""
+
+
+def youtube_info(url):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": "bestaudio[protocol=https]/best[protocol=https]",
+        "cachedir": False,
+        "logger": logging.Logger("ftm.yt", level=logging.CRITICAL),
+    }
+    try:
+        with PublicYoutube(opts) as downloader:
+            info = downloader.extract_info(url, download=False, ie_key="Youtube")
+    except yt_dlp.utils.DownloadError as exc:
+        message = (
+            "YouTube requires sign-in."
+            if "sign in" in str(exc).lower()
+            else "YouTube could not provide this video."
+        )
+        raise YoutubeUnavailable(
+            message + " Upload an authorized file or import a transcript."
+        ) from None
     if (
-        parsed.scheme not in {"https", "http"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
+        not info
+        or info.get("is_live")
+        or not re.fullmatch(r"[A-Za-z0-9_-]{11}", info.get("id", ""))
     ):
-        raise ValueError("Use a public HTTP or HTTPS URL without embedded credentials.")
-    if parsed.port not in {None, 80, 443}:
-        raise ValueError("Only standard HTTP/HTTPS ports are supported.")
-    addresses = socket.getaddrinfo(
-        parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
-    )
-    if not addresses or any(not ipaddress.ip_address(entry[4][0]).is_global for entry in addresses):
-        raise ValueError("Local and private network URLs are not supported.")
-    return parsed
-
-
-def fetch_direct(url, directory):
-    # Validate every redirect, impose timeouts, stream to disk, cap download size.
-    for _ in range(6):
-        public_url(url)
-        with requests.get(url, stream=True, allow_redirects=False, timeout=(15, 60)) as response:
-            if response.status_code in {301, 302, 303, 307, 308}:
-                location = response.headers.get("Location")
-                if not location:
-                    raise ValueError("The media URL returned an invalid redirect.")
-                url = urljoin(url, location)
-                continue
-            response.raise_for_status()
-            if "text/html" in response.headers.get("Content-Type", "").lower():
-                raise ValueError(
-                    "This is a webpage. Use a direct media file URL or upload the file."
-                )
-            if int(response.headers.get("Content-Length") or 0) > MAX_BYTES:
-                raise ValueError("The media file exceeds 500 MB.")
-            path = str(Path(directory) / "download.media")
-            total = 0
-            with open(path, "wb") as output:
-                for chunk in response.iter_content(1024 * 1024):
-                    total += len(chunk)
-                    if total > MAX_BYTES:
-                        raise ValueError("The download exceeds 500 MB.")
-                    output.write(chunk)
-            return path, "Linked recording", None
-    raise ValueError("Too many redirects. Upload the file instead.")
+        raise ValueError("Choose a single recorded YouTube video.")
+    return info
 
 
 def fetch_youtube(url, directory):
-    skip_reason = []
-
-    def reject(info, *, incomplete=False):
-        if info.get("is_live") or info.get("live_status") == "is_live":
-            skip_reason[:] = ["Live streams are not supported."]
-            return "Live streams are not supported."
-        if (info.get("duration") or 0) > MAX_DURATION:
-            reason = f"This video exceeds the {MAX_DURATION // 60}-minute limit. Increase MAX_DURATION_SECONDS or use a shorter recording."
-            skip_reason[:] = [reason]
-            return reason
-        return None
-
-    def limit_download(event):
-        if event.get("downloaded_bytes", 0) > MAX_BYTES:
-            raise ValueError("The download exceeds 500 MB.")
-
-    options = {
-        "format": "bestaudio/best",
-        "noplaylist": True,
-        "outtmpl": str(Path(directory) / "source.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "socket_timeout": 30,
-        "retries": 2,
-        "max_filesize": MAX_BYTES,
-        "match_filter": reject,
-        "progress_hooks": [limit_download],
-    }
-    with yt_dlp.YoutubeDL(options) as downloader:
-        try:
-            info = downloader.extract_info(url, download=True)
-        except yt_dlp.utils.DownloadError as exc:
-            message = str(exc).lower()
-            if "not a bot" in message or "sign in" in message:
-                raise ValueError(
-                    "YouTube blocked this server download. Download on your own computer and upload the audio/video; changing the search model will not fix this."
-                ) from exc
-            raise ValueError(
-                "YouTube download failed. Try an uploaded file. Downloader details: "
-                + str(exc)[:250]
-            ) from exc
-        if skip_reason:
-            raise ValueError(skip_reason[0])
-        if not info or info.get("_type") in {"playlist", "multi_video"}:
-            raise ValueError("Paste a link to one video, not a channel or playlist.")
-        downloads = info.get("requested_downloads") or []
-        path = downloads[0].get("filepath") if downloads else downloader.prepare_filename(info)
-        if not path or not Path(path).is_file():
-            raise ValueError(
-                "YouTube download was blocked or skipped. Upload the recording instead."
-            )
-        if Path(path).stat().st_size > MAX_BYTES:
-            raise ValueError("The download exceeds 500 MB.")
-        video_id = info.get("id", "")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-            raise ValueError("Could not identify a YouTube video.")
-        return path, info.get("title", "YouTube recording"), video_id
+    info = youtube_info(url)
+    path, _, _ = fetch_direct(info["url"], directory, youtube=True)
+    return path, info.get("title") or "YouTube recording", info["id"]
 
 
 def source_key(upload, url):
@@ -150,7 +109,7 @@ def source_key(upload, url):
     return ("url", url.strip())
 
 
-def prepare_source(upload, url, progress):
+def prepare_source(upload, url, progress, start=0, end=None):
     if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
         raise ValueError("Install FFmpeg and FFprobe before importing media.")
     directory = tempfile.mkdtemp(prefix="media_search_")
@@ -164,11 +123,61 @@ def prepare_source(upload, url, progress):
                 source, title, video_id = fetch_youtube(url.strip(), directory)
             else:
                 source, title, video_id = fetch_direct(url.strip(), directory)
+        if start or end is not None:
+            if (
+                not math.isfinite(start)
+                or start < 0
+                or (
+                    end is not None
+                    and (not math.isfinite(end) or not start < end <= start + MAX_DURATION)
+                )
+            ):
+                raise ValueError("Invalid excerpt interval.")
+            trimmed = str(Path(directory) / "excerpt.mkv")
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-format_whitelist",
+                    INPUT_FORMATS,
+                    "-protocol_whitelist",
+                    "file",
+                    "-ss",
+                    str(start),
+                    "-i",
+                    source,
+                    "-t",
+                    str(end - start if end is not None else MAX_DURATION + 1),
+                    "-map",
+                    "0:a:0",
+                    "-map",
+                    "0:V:0?",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-c:a",
+                    "flac",
+                    "-fs",
+                    str(MAX_BYTES),
+                    trimmed,
+                ],
+                capture_output=True,
+                check=True,
+                timeout=600,
+            )
+            source = trimmed
         probe = subprocess.run(
             [
                 "ffprobe",
                 "-v",
                 "error",
+                "-format_whitelist",
+                INPUT_FORMATS,
+                "-protocol_whitelist",
+                "file",
                 "-select_streams",
                 "V:0",
                 "-show_entries",
@@ -192,6 +201,10 @@ def prepare_source(upload, url, progress):
                 "-v",
                 "error",
                 "-y",
+                "-format_whitelist",
+                INPUT_FORMATS,
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 source,
                 "-vn",
@@ -251,6 +264,10 @@ def video_clip(video, wav, start, end, cache_dir):
                 "-y",
                 "-ss",
                 str(start),
+                "-format_whitelist",
+                INPUT_FORMATS,
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 video,
                 "-ss",

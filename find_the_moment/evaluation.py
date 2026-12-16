@@ -9,6 +9,8 @@ import statistics
 import time
 from pathlib import Path
 
+import numpy as np
+
 from .core import (
     PASSAGE_SECONDS,
     SEARCH_METHODS,
@@ -51,7 +53,7 @@ def validate_cases(data, store):
 
 
 def temporal_hit(passage, case):
-    if passage["recording_id"] != case["recording_id"]:
+    if passage["start"] is None or passage["recording_id"] != case["recording_id"]:
         return False
     a, b = float(case["expected_start"]), float(case["expected_end"])
     start, end = passage["start"], passage["end"]
@@ -60,7 +62,11 @@ def temporal_hit(passage, case):
 
 def score_hits(hits, case, shortlist=None):
     first = hits[0] if hits else None
-    clip_seconds = first["play_end"] - first["play_start"] if first else None
+    clip_seconds = (
+        first["play_end"] - first["play_start"]
+        if first and first["play_start"] is not None
+        else None
+    )
     if not case.get("present", True):
         return dict(
             candidate_hit20=None,
@@ -79,7 +85,7 @@ def score_hits(hits, case, shortlist=None):
     )
     hit1 = int(1 in ranks)
     coverage = 0.0
-    if first and first["recording_id"] == case["recording_id"]:
+    if first and first["play_start"] is not None and first["recording_id"] == case["recording_id"]:
         coverage = overlap(first["play_start"], first["play_end"], a, b) / (b - a)
     if candidate_hit20 is None:
         stage = None
@@ -115,13 +121,31 @@ def passage_record(passage):
     return {field: passage[field] for field in fields if field in passage}
 
 
+def top_five(hits, case):
+    rank = (
+        next((i for i, p in enumerate(hits[:5], 1) if temporal_hit(p, case)), None)
+        if case.get("present", True)
+        else None
+    )
+    metrics = dict(
+        hit5=int(bool(rank)),
+        recall5=int(bool(rank)),
+        mrr5=1 / rank if rank else 0,
+        ndcg5=1 / math.log2(1 + rank) if rank else 0,
+    )
+    return metrics if case.get("present", True) else dict.fromkeys(metrics)
+
+
 def collect_queries(engine, cases, scope, methods, variants, split, progress):
     records = []
     total = len(cases) * len(methods) * len(variants)
     for seconds, strategy in variants:
         for method in methods:
             settings = dict(
-                count=3, strategy=strategy, padding=BENCHMARK_PADDING, passage_seconds=seconds
+                count=5 if split == "library" else 3,
+                strategy=strategy,
+                padding=BENCHMARK_PADDING,
+                passage_seconds=seconds,
             )
             # Warm the model and any alternate passage index before timing.
             engine.search(cases[0]["query"], scope, "Spoken content", method, **settings)
@@ -153,6 +177,7 @@ def collect_queries(engine, cases, scope, methods, variants, split, progress):
                         top_score=evidence_score(hits[0] if hits else None, method),
                         returned_count=len(hits),
                         **score_hits(hits, case, shortlist),
+                        **(top_five(hits, case) if split == "library" else {}),
                         warnings="; ".join(warnings),
                         shortlist=json.dumps([passage_record(p) for p in shortlist]),
                         returned=json.dumps([passage_record(p) for p in hits]),
@@ -218,6 +243,13 @@ def summarize(rows, cutoff):
             key: rows[0][key]
             for key in ("split", "method", "passage_seconds", "strategy", "padding")
         },
+        **(
+            {key: mean_field(positive, key) for key in ("hit5", "recall5", "mrr5", "ndcg5")}
+            if "hit5" in rows[0]
+            else {}
+        ),
+        mean_search_seconds=statistics.mean(r["search_seconds"] for r in rows),
+        p95_search_seconds=float(np.percentile([r["search_seconds"] for r in rows], 95)),
         positive_queries=len(positive),
         absent_queries=len(rows) - len(positive),
         candidate_hit20=mean_field(positive, "candidate_hit20"),
@@ -374,7 +406,7 @@ def run_saved_evaluation(engine, scope, methods, progress=lambda *a, **k: None, 
     if unprocessed:
         raise ValueError("Process every selected recording before evaluating.")
     fingerprint = {
-        "cache_version": 2,
+        "cache_version": 3,
         "scope": sorted(scope),
         "methods": methods,
         "cases": cases,

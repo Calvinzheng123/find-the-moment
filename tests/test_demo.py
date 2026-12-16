@@ -23,3 +23,20 @@ class DemoTests(unittest.TestCase):
             demo.main()
         run.assert_not_called()
         engine.return_value.import_recording.assert_not_called()
+
+    def test_catalog_and_chimes(self):
+        import tempfile
+
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as folder:
+            for name, item in demo.CATALOG.items():
+                path = demo.make_sample(folder, name)
+                if item.get("sound"):
+                    audio, sr = sf.read(path)
+                    self.assertEqual(max(abs(audio[: 6 * sr])), 0)
+                    self.assertGreater(max(abs(audio[6 * sr : 8 * sr])), 0.5)
+                else:
+                    for question, i in item["examples"]:
+                        self.assertIn(item["lines"][i], path.read_text())
+                        self.assertIn(question, demo.sample_guide(name))

@@ -34,10 +34,16 @@ class Engine:
     def __init__(self, store=None, models=None):
         self.store = store or Store()
         self.models = models or Models()
+        self.transcription_lock = threading.Lock()
 
     def build_index(self, recording_id, segments, generated, progress):
         self.store.get(recording_id)
+        progress(0.56, desc="Segmenting transcript")
+        if segments and segments[0]["start"] is None:
+            progress(0.6, desc="Generating embeddings")
+            return segments, [], self.models.encode([s["text"] for s in segments], "Document"), []
         passages = group_segments(segments)
+        progress(0.6, desc="Generating embeddings")
         units = group_segments(segments, 30, False)
         vectors = (
             self.models.encode([p["text"] for p in passages], "Document")
@@ -80,7 +86,7 @@ class Engine:
                 try:
                     c.update(self.models.describe(text))
                 except Exception as exc:
-                    logging.warning("Metadata fallback: %s", exc)
+                    logging.warning("Metadata fallback: %s", type(exc).__name__)
                     warnings.append(
                         f"Section {i + 1}: used transcript-based title because generation failed."
                     )
@@ -103,12 +109,16 @@ class Engine:
     def process(self, recording_id, generated, progress, acquisition=0):
         recording = self.store.get(recording_id)
         started = time.perf_counter()
-        with LOCK:
+        with self.transcription_lock:
+            if not recording["wav"]:
+                raise ValueError("Transcript only. Use transcript corrections.")
             segments = self.models.transcribe(recording["wav"], progress, recording["duration"])
+        with LOCK:
             transcription = time.perf_counter() - started
             passages, chapters, vectors, warnings = self.build_index(
                 recording_id, segments, generated, progress
             )
+            progress(0.96, desc="Building search index")
             self.store.save_index(
                 recording_id,
                 segments,
@@ -129,7 +139,14 @@ class Engine:
 
     def correct_transcript(self, recording_id, rows, generated, progress):
         recording = self.store.get(recording_id)
-        segments = validate_segments(rows, recording["duration"])
+        if not recording["media"] and not recording["duration"]:
+            segments = [
+                dict(start=None, end=None, text=str(row[2]).strip()) for row in rows if row[2]
+            ]
+            if not segments:
+                raise ValueError("Enter transcript text.")
+        else:
+            segments = validate_segments(rows, recording["duration"])
         started = time.perf_counter()
         with LOCK:
             passages, chapters, vectors, warnings = self.build_index(
@@ -183,7 +200,7 @@ class Engine:
         return spans, vectors
 
     def speech_passages(self, index, seconds, progress):
-        if seconds == PASSAGE_SECONDS:
+        if seconds == PASSAGE_SECONDS or not index["recording"]["duration"]:
             return index["passages"], index["vectors"]
         cached = self.store.load_passage_variant(index, seconds)
         if cached is not None:
@@ -213,6 +230,7 @@ class Engine:
         *,
         passage_seconds=PASSAGE_SECONDS,
         shortlist=None,
+        timing=None,
         cutoff=None,
     ):
         if not query or not query.strip():
@@ -260,6 +278,7 @@ class Engine:
                                 recording_id=rid,
                                 title=recording["title"],
                                 mode="Speech",
+                                chapter_id=chapter["id"] if chapter else None,
                                 chapter_title=chapter["title"] if chapter else "",
                                 section_type=chapter["section_type"]
                                 if chapter and chapter.get("reviewed")
@@ -267,7 +286,7 @@ class Engine:
                             )
                         )
                     speech_vectors.append(vectors)
-                if mode in {"Sounds", "Both"}:
+                if mode in {"Sounds", "Both"} and recording["media"]:
                     spans, vectors = self.sounds(rid, int(seconds), progress)
                     ranked = retrieve(
                         query,
@@ -291,12 +310,17 @@ class Engine:
             if speech_items:
                 corpus = np.concatenate(speech_vectors)
                 speech = retrieve(query, speech_items, corpus, q, method, 20)
+                if timing is not None:
+                    timing["Retrieval"] = time.perf_counter() - started
                 if shortlist is not None:
                     shortlist.extend(dict(p) for p in speech)
                 if method == "Hybrid + reranker":
                     progress(0.9, desc="Reranking candidate passages…")
                     try:
+                        before = time.perf_counter()
                         values = self.models.rerank(query, speech)
+                        if timing is not None:
+                            timing["Reranking"] = time.perf_counter() - before
                         for p, value in zip(speech, values):
                             p["rerank_score"] = float(value)
                         # Preserve a small explicit section-intent signal after reranking.
@@ -332,6 +356,10 @@ class Engine:
         for p in selected:
             index = indexes[p["recording_id"]]
             r = index["recording"]
+            p["offset"] = r["offset"] or 0
+            if p["start"] is None:
+                p.update(play_start=None, play_end=None, video_id=None)
+                continue
             p["play_start"], p["play_end"] = context_range(
                 p,
                 index["segments"],

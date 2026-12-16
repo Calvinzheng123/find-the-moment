@@ -127,3 +127,33 @@ def resolve_search_method(user_id: str, *, diagnostics: Diagnostics | None = Non
         logger.warning("Confidence ranking unavailable")
     logger.info("Speech ranking: %s (%s)", result.method, result.source)
     return result
+
+
+def suggestions_enabled():
+    """An independent local switch, optionally overridden by a configured flag."""
+    local = os.getenv("FTM_SHOW_SUGGESTIONS", "true").lower() not in {"0", "false", "no", "off"}
+    name = os.getenv("CONFIDENCE_SUGGESTIONS_FLAG_NAME", "").strip()
+    secret = os.getenv("CONFIDENCE_CLIENT_SECRET", "").strip()
+    if name and secret and user_id():
+        try:
+            from openfeature.evaluation_context import EvaluationContext
+            from openfeature.flag_evaluation import Reason
+
+            client = _get_client(secret, None)
+            if client is not None:
+                details = client.get_boolean_details(
+                    name + ".enabled",
+                    default_value=local,
+                    evaluation_context=EvaluationContext(
+                        targeting_key=user_id(), attributes={"user_id": user_id()}
+                    ),
+                )
+                if (
+                    details.error_code is None
+                    and details.reason == Reason.TARGETING_MATCH
+                    and isinstance(details.value, bool)
+                ):
+                    return details.value
+        except Exception:
+            logger.warning("Suggestion flag unavailable")
+    return local

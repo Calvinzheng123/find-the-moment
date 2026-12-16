@@ -20,8 +20,17 @@ class Store:
         self.root = Path(root or os.getenv("MEDIA_LIBRARY_DIR", "./recording_library")).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = self.root / "catalog.sqlite3"
+        self.migrate()
+
+    def migrate(self):
         with self.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS sources(
+                  recording_id TEXT PRIMARY KEY, kind TEXT NOT NULL, creator TEXT,
+                  offset REAL NOT NULL DEFAULT 0, media INTEGER NOT NULL DEFAULT 1);
+                CREATE TABLE IF NOT EXISTS origins(key TEXT PRIMARY KEY, recording_id TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS recommendations(recording_id TEXT PRIMARY KEY, generation TEXT, payload TEXT);
                 CREATE TABLE IF NOT EXISTS recordings(
                   id TEXT PRIMARY KEY, title TEXT NOT NULL, directory TEXT NOT NULL,
                   duration REAL NOT NULL, video_id TEXT, active_index TEXT,
@@ -47,28 +56,46 @@ class Store:
 
     def list(self):
         with self.connect() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM recordings ORDER BY created DESC")]
+            return [
+                dict(r)
+                for r in db.execute(
+                    "SELECT r.*,s.kind,s.creator,s.offset,coalesce(s.media,1) AS media FROM recordings r LEFT JOIN sources s ON r.id=s.recording_id ORDER BY created DESC"
+                )
+            ]
 
     def get(self, recording_id):
         with self.connect() as db:
-            row = db.execute("SELECT * FROM recordings WHERE id=?", (recording_id,)).fetchone()
+            row = db.execute(
+                "SELECT r.*,s.kind,s.creator,s.offset,coalesce(s.media,1) AS media FROM recordings r LEFT JOIN sources s ON r.id=s.recording_id WHERE id=?",
+                (recording_id,),
+            ).fetchone()
         if row is None:
             raise ValueError("Recording not found. Refresh the library.")
         result = dict(row)
         result["timings"] = json.loads(result["timings"])
         directory = Path(result["directory"])
         result["wav"] = str(directory / "recording.wav")
+        if not result["media"]:
+            result.update(wav=None, video=None)
+            return result
         if not Path(result["wav"]).is_file():
             raise ValueError("Saved audio is missing. Import the recording again.")
         video = directory / "source.video"
         result["video"] = str(video) if video.is_file() else None
         return result
 
+    def lookup(self, key):
+        with self.connect() as db:
+            row = db.execute("SELECT recording_id FROM origins WHERE key=?", (key,)).fetchone()
+            return row[0] if row else None
+
     def ingest(self, prepared):
         video = prepared.get("video")
         try:
             with open(video or prepared["wav"], "rb") as source:
                 digest = hashlib.file_digest(source, "sha256")
+            if prepared.get("text_only"):
+                digest.update(b"transcript")
             if video:
                 # Two videos with identical audio can show different footage.
                 digest.update(b"video")
@@ -80,7 +107,8 @@ class Store:
                     return recording_id, True
                 destination.mkdir(exist_ok=True)
                 try:
-                    shutil.move(prepared["wav"], destination / "recording.wav")
+                    if not prepared.get("text_only"):
+                        shutil.move(prepared["wav"], destination / "recording.wav")
                     if video:
                         if Path(video).is_relative_to(prepared["directory"]):
                             shutil.move(video, destination / "source.video")
@@ -97,6 +125,16 @@ class Store:
                             None,
                             "{}",
                             time.time(),
+                        ),
+                    )
+                    db.execute(
+                        "INSERT INTO sources VALUES(?,?,?,?,?)",
+                        (
+                            recording_id,
+                            prepared.get("kind") or ("Video" if video else "Audio"),
+                            prepared.get("creator"),
+                            prepared.get("offset", 0),
+                            int(not prepared.get("text_only")),
                         ),
                     )
                     db.commit()
@@ -121,7 +159,14 @@ class Store:
                 folder / "embeddings.npy", np.asarray(vectors, dtype=np.float32), allow_pickle=False
             )
             (folder / "transcript.txt").write_text(
-                "\n".join(f"[{s['start']:.3f}–{s['end']:.3f}] {s['text']}" for s in segments),
+                "\n".join(
+                    (
+                        s["text"]
+                        if s["start"] is None
+                        else f"[{s['start']:.3f}–{s['end']:.3f}] {s['text']}"
+                    )
+                    for s in segments
+                ),
                 encoding="utf-8",
             )
             (folder / "chapters.json").write_text(
@@ -130,6 +175,7 @@ class Store:
             values = dict(recording["timings"])
             values.update(timings or {})
             with self.connect() as db:
+                db.execute("DELETE FROM recommendations WHERE recording_id=?", (recording_id,))
                 db.execute(
                     "UPDATE recordings SET active_index=?,timings=? WHERE id=?",
                     (str(folder), json.dumps(values), recording_id),
@@ -376,3 +422,38 @@ class Store:
                     continue
                 shutil.move(str(path), str(self.root / path.name))
             os.replace(source / "catalog.sqlite3", self.db)
+            self.migrate()
+
+    def rename(self, rid, title):
+        title = title.strip()
+        if not 1 <= len(title) <= 180:
+            raise ValueError("Enter a title up to 180 characters.")
+        with self.connect() as db:
+            db.execute("UPDATE recordings SET title=? WHERE id=?", (title, rid))
+
+    def remove(self, rid):
+        row = self.get(rid)
+        folder = Path(row["directory"])
+        if (
+            len(rid) != 24
+            or any(c not in "0123456789abcdef" for c in rid)
+            or folder.resolve() != self.root / rid
+            or folder.is_symlink()
+        ):
+            raise ValueError("Unexpected source directory.")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for table in (
+                "bookmarks",
+                "sound_indexes",
+                "evaluation_cases",
+                "evaluation_initialized",
+                "sources",
+                "origins",
+                "recommendations",
+            ):
+                db.execute(f"DELETE FROM {table} WHERE recording_id=?", (rid,))
+            db.execute("DELETE FROM recordings WHERE id=?", (rid,))
+            trash = self.root / f".removed-{uuid.uuid4().hex}"
+            folder.rename(trash)
+        shutil.rmtree(trash)

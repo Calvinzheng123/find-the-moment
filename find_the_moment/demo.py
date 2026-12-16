@@ -61,3 +61,36 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+CATALOG = {
+    d["title"]: d for d in json.loads((Path(__file__).parent / "data" / "demos.json").read_text())
+}
+
+
+def make_sample(folder, name):
+    """Original examples created for this repository. No remote media required."""
+    demo = CATALOG[name]
+    if not demo.get("sound"):
+        path = Path(folder) / (name + ".txt")
+        path.write_text("\n".join(demo["lines"]), encoding="utf-8")
+        return path
+    import numpy as np
+    import soundfile as sf
+
+    path = Path(folder) / (name + ".wav")
+    samples = np.zeros(18 * 16000)
+    t = np.arange(16000) / 16000
+    for second, hz in [(6, 523), (7, 784)]:
+        samples[second * 16000 : (second + 1) * 16000] = (
+            0.6 * np.sin(2 * np.pi * hz * t) * np.exp(-5 * t)
+        )
+    sf.write(path, samples, 16000)
+    return path
+
+
+def sample_guide(name):
+    data = CATALOG[name]
+    lines = ["Original Find the Moment sample · CC0 1.0"]
+    for question, ref in data["examples"]:
+        lines.append(question + " — " + (data["lines"][ref] if isinstance(ref, int) else ref))
+    return "\n\n".join(lines)
