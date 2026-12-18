@@ -6,6 +6,8 @@ from collections import Counter
 
 import numpy as np
 
+from .profiling import measure
+
 LABELS = [
     "Discussion",
     "Definition",
@@ -162,27 +164,30 @@ def bm25(query, texts):
 def retrieve(query, items, vectors, query_vector, method="Hybrid", limit=20):
     if not items:
         return []
-    semantic = np.asarray(vectors) @ query_vector
+    with measure("semantic"):
+        semantic = np.asarray(vectors) @ query_vector
+        sr = list(np.argsort(semantic)[::-1])
     if not np.isfinite(semantic).all():
         raise ValueError("Invalid similarity values.")
-    lexical = bm25(query, [p["text"] for p in items])
-    sr = list(np.argsort(semantic)[::-1])
-    lr = list(np.argsort(lexical)[::-1])
+    with measure("bm25"):
+        lexical = bm25(query, [p["text"] for p in items])
+        lr = list(np.argsort(lexical)[::-1])
     if method == "Keyword":
         order = [i for i in lr if lexical[i] > 0]
     elif method == "Semantic":
         order = sr
     else:
-        fused = {int(i): 1 / (60 + r) for r, i in enumerate(sr, 1)}
-        for r, i in enumerate(lr, 1):
-            if lexical[i] > 0:
-                fused[int(i)] += 1 / (60 + r)
-        target = intent(query)
-        if target:
-            for i in fused:
-                if items[i].get("section_type") == target:
-                    fused[i] += 0.005
-        order = sorted(fused, key=lambda i: fused[i], reverse=True)
+        with measure("rrf"):
+            fused = {int(i): 1 / (60 + r) for r, i in enumerate(sr, 1)}
+            for r, i in enumerate(lr, 1):
+                if lexical[i] > 0:
+                    fused[int(i)] += 1 / (60 + r)
+            target = intent(query)
+            if target:
+                for i in fused:
+                    if items[i].get("section_type") == target:
+                        fused[i] += 0.005
+            order = sorted(fused, key=lambda i: fused[i], reverse=True)
     return [
         dict(items[int(i)], similarity=float(semantic[i]), keyword_score=float(lexical[i]))
         for i in order[:limit]

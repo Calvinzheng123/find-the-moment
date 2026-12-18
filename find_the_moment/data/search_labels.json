@@ -1,0 +1,40 @@
+{
+  "f290ad9f1dee714d049f1204": {
+    "passages":"bd0a4724d09e29360d1425725fb48db0354d9659a3467a61fa0f3b44e0bd8aa8",
+    "dev":[
+      ["What should listeners subscribe to?",4.42,11.06],
+      ["Where are NASA's other podcasts listed?",21.54,33.18],
+      ["Which NASA space center produces the podcast?",40.34,42.58],
+      ["What is the episode number?",40.34,44.98],
+      ["How do astronauts train for a spacewalk?"],
+      ["Who hosts the NASA podcast?"],
+      ["How does the Space Center produce rocket fuel?"],
+      ["When did the first moon landing happen?"]
+    ],
+    "test":[
+      ["What is the title of episode 447?",42.58,44.98],
+      ["How can I keep up with the latest from NASA?",17.8,21.54],
+      ["oxygen in spaceflight"],
+      ["What is the cost of a NASA mission?"]
+    ]
+  },
+  "3c949493a2299bfc522cdc18": {
+    "passages":"75ae54c583a0dc9748b66277474f233f07def25a73350704a912892a87e1b3f9",
+    "dev":[
+      ["What are neural networks made of?",78,97],
+      ["How many problem sets are there?",167,181],
+      ["What format should the final project use?",196,212],
+      ["Will the course provide compute?",264,286],
+      ["How does dropout prevent overfitting?"],
+      ["What is the learning rate schedule?"],
+      ["When is the final project due?"],
+      ["What is the policy on late problem sets?"]
+    ],
+    "test":[
+      ["What percentage of the grade is a final project?",185,197],
+      ["What is the maximum group size?",258,267],
+      ["How do I implement attention in PyTorch?"],
+      ["How is the final exam graded?"]
+    ]
+  }
+}

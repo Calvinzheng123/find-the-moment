@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .profiling import measure
+
 
 class Store:
     def __init__(self, root=None):
@@ -54,6 +56,7 @@ class Store:
         db.row_factory = sqlite3.Row
         return db
 
+    @measure("sqlite")
     def list(self):
         with self.connect() as db:
             return [
@@ -63,6 +66,7 @@ class Store:
                 )
             ]
 
+    @measure("sqlite")
     def get(self, recording_id):
         with self.connect() as db:
             row = db.execute(
@@ -145,12 +149,21 @@ class Store:
         finally:
             shutil.rmtree(prepared["directory"], ignore_errors=True)
 
-    def save_index(self, recording_id, segments, passages, chapters, vectors, timings=None):
+    def save_index(
+        self, recording_id, segments, passages, chapters, vectors, timings=None, *, revision=None
+    ):
         recording = self.get(recording_id)
         # Write a complete new generation before changing the active pointer.
         folder = Path(recording["directory"]) / f"index-{uuid.uuid4().hex}"
         folder.mkdir()
-        data = {"segments": segments, "passages": passages, "chapters": chapters}
+        data = {
+            "segments": segments,
+            "passages": passages,
+            "chapters": chapters,
+            "embedding_revision": os.getenv("FTM_EMBEDDING_REVISION", "")
+            if revision is None
+            else revision,
+        }
         try:
             (folder / "index.json").write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -190,7 +203,8 @@ class Store:
             return None
         directory = Path(recording["active_index"])
         data = json.loads((directory / "index.json").read_text(encoding="utf-8"))
-        data["vectors"] = np.load(directory / "embeddings.npy", allow_pickle=False)
+        with measure("passage_loading"):
+            data["vectors"] = np.load(directory / "embeddings.npy", allow_pickle=False)
         data["recording"] = recording
         data["transcript_path"] = str(directory / "transcript.txt")
         data["chapter_path"] = str(directory / "chapters.json")
@@ -201,13 +215,23 @@ class Store:
         if index is None:
             raise ValueError("Process the recording first.")
         self.save_index(
-            recording_id, index["segments"], index["passages"], chapters, index["vectors"]
+            recording_id,
+            index["segments"],
+            index["passages"],
+            chapters,
+            index["vectors"],
+            revision=index.get("embedding_revision", ""),
         )
 
+    @measure("passage_loading")
     def load_passage_variant(self, index, seconds):
         path = Path(index["recording"]["active_index"]) / f"passages-{seconds}.npz"
         if path.is_file():
             with np.load(path, allow_pickle=False) as data:
+                if "revision" not in data or data["revision"].item() != os.getenv(
+                    "FTM_EMBEDDING_REVISION", ""
+                ):
+                    return None
                 return json.loads(data["passages"].item()), data["vectors"]
         return None
 
@@ -216,7 +240,12 @@ class Store:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
             temporary = Path(output.name)
             try:
-                np.savez(output, passages=json.dumps(passages), vectors=vectors)
+                np.savez(
+                    output,
+                    passages=json.dumps(passages),
+                    vectors=vectors,
+                    revision=os.getenv("FTM_EMBEDDING_REVISION", ""),
+                )
                 output.close()
                 temporary.replace(path)
             finally:
@@ -226,6 +255,7 @@ class Store:
         recording = self.get(recording_id)
         folder = Path(recording["directory"]) / f"sound-{seconds}-{uuid.uuid4().hex}"
         folder.mkdir()
+        (folder / "revision.txt").write_text(os.getenv("FTM_EMBEDDING_REVISION", ""))
         (folder / "spans.json").write_text(json.dumps(spans), encoding="utf-8")
         np.save(
             folder / "embeddings.npy", np.asarray(vectors, dtype=np.float32), allow_pickle=False
@@ -237,17 +267,22 @@ class Store:
             )
 
     def load_sounds(self, recording_id, seconds):
-        with self.connect() as db:
-            row = db.execute(
-                "SELECT directory FROM sound_indexes WHERE recording_id=? AND seconds=?",
-                (recording_id, seconds),
-            ).fetchone()
+        with measure("sqlite"):
+            with self.connect() as db:
+                row = db.execute(
+                    "SELECT directory FROM sound_indexes WHERE recording_id=? AND seconds=?",
+                    (recording_id, seconds),
+                ).fetchone()
         if not row:
             return None
         folder = Path(row["directory"])
-        return json.loads((folder / "spans.json").read_text()), np.load(
-            folder / "embeddings.npy", allow_pickle=False
-        )
+        revision = folder / "revision.txt"
+        if not revision.exists() or revision.read_text() != os.getenv("FTM_EMBEDDING_REVISION", ""):
+            return None
+        with measure("passage_loading"):
+            return json.loads((folder / "spans.json").read_text()), np.load(
+                folder / "embeddings.npy", allow_pickle=False
+            )
 
     def bookmark(self, recording_id, start, end, note):
         recording = self.get(recording_id)
@@ -259,6 +294,7 @@ class Store:
                 (uuid.uuid4().hex, recording_id, float(start), float(end), str(note), time.time()),
             )
 
+    @measure("sqlite")
     def bookmarks(self):
         with self.connect() as db:
             return [
@@ -278,6 +314,7 @@ class Store:
         )
         return str(path)
 
+    @measure("sqlite")
     def cases(self, recording_ids):
         if not recording_ids:
             return []

@@ -2,8 +2,11 @@
 
 import logging
 import math
+import os
 import threading
 import time
+from collections import OrderedDict
+from hashlib import sha256
 
 import numpy as np
 
@@ -25,6 +28,7 @@ from .core import (
     validate_segments,
 )
 from .models import Models
+from .profiling import current, measure
 from .storage import Store
 
 LOCK = threading.RLock()
@@ -35,6 +39,27 @@ class Engine:
         self.store = store or Store()
         self.models = models or Models()
         self.transcription_lock = threading.Lock()
+        self._queries = OrderedDict()
+
+    def _query(self, query, indexes):
+        # UI-only cache. Offline evaluation continues to encode every query.
+        trace = current.get()
+        if trace is None:
+            return self.models.encode(query, "SearchQuery")
+        scope = tuple(
+            (rid, i["recording"]["active_index"], i["recording"]["title"])
+            for rid, i in indexes.items()
+        )
+        key = (os.getenv("FTM_EMBEDDING_REVISION"), scope, sha256(query.encode()).digest())
+        if key in self._queries:
+            self._queries.move_to_end(key)
+            trace.query_hit = True
+        else:
+            self._queries[key] = self.models.encode(query, "SearchQuery")
+            if len(self._queries) > 64:
+                self._queries.popitem(last=False)
+        trace.query_vector = self._queries[key]
+        return trace.query_vector
 
     def build_index(self, recording_id, segments, generated, progress):
         self.store.get(recording_id)
@@ -200,15 +225,22 @@ class Engine:
         return spans, vectors
 
     def speech_passages(self, index, seconds, progress):
-        if seconds == PASSAGE_SECONDS or not index["recording"]["duration"]:
+        standard = seconds == PASSAGE_SECONDS or not index["recording"]["duration"]
+        revision = os.getenv("FTM_EMBEDDING_REVISION", "")
+        # Older primary indexes predate revision metadata. Keep them readable.
+        if standard and index.get("embedding_revision", revision) == revision:
             return index["passages"], index["vectors"]
         cached = self.store.load_passage_variant(index, seconds)
         if cached is not None:
             return cached
-        passages = group_segments(index["segments"], seconds)
+        passages = (
+            [dict(p) for p in index["passages"]]
+            if standard
+            else group_segments(index["segments"], seconds)
+        )
         vectors = index["vectors"][:0]
         if passages:
-            progress(0.2, desc=f"Indexing short passages for {index['recording']['title']}…")
+            progress(0.2, desc=f"Indexing passages for {index['recording']['title']}…")
             texts = [p["text"] for p in passages]
             vectors = self.models.encode(texts, "Document")
             for passage, label in zip(passages, self.models.classify(texts)):
@@ -254,11 +286,6 @@ class Engine:
         indexes = {}
         warnings = []
         with LOCK:
-            q = (
-                np.zeros(768, dtype=np.float32)
-                if method == "Keyword" and mode == "Spoken content"
-                else self.models.encode(query, "SearchQuery")
-            )
             for rid in recording_ids:
                 index = self.store.load_index(rid)
                 if index is None:
@@ -267,9 +294,20 @@ class Engine:
                     )
                     continue
                 indexes[rid] = index
+            if current.get() is not None:
+                current.get().indexes = indexes
+            if method == "Keyword" and mode == "Spoken content":
+                q = np.zeros(768, dtype=np.float32)
+            else:
+                with measure("query_embedding"):
+                    q = self._query(query, indexes)
+            for rid, index in indexes.items():
                 recording = index["recording"]
                 if mode in {"Spoken content", "Both"}:
                     passages, vectors = self.speech_passages(index, passage_seconds, progress)
+                    if current.get() is not None:
+                        # Related questions use exactly the passage variant just ranked.
+                        index.update(passages=passages, vectors=vectors)
                     for p in passages:
                         chapter = chapter_for(p["start"], p["end"], index["chapters"])
                         speech_items.append(
@@ -308,7 +346,11 @@ class Engine:
                     all_sounds += ranked
             speech = []
             if speech_items:
-                corpus = np.concatenate(speech_vectors)
+                corpus = (
+                    speech_vectors[0]
+                    if len(speech_vectors) == 1
+                    else np.concatenate(speech_vectors)
+                )
                 speech = retrieve(query, speech_items, corpus, q, method, 20)
                 if timing is not None:
                     timing["Retrieval"] = time.perf_counter() - started
@@ -318,7 +360,8 @@ class Engine:
                     progress(0.9, desc="Reranking candidate passages…")
                     try:
                         before = time.perf_counter()
-                        values = self.models.rerank(query, speech)
+                        with measure("rerank_compute"):
+                            values = self.models.rerank(query, speech)
                         if timing is not None:
                             timing["Reranking"] = time.perf_counter() - before
                         for p, value in zip(speech, values):

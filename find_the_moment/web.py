@@ -14,16 +14,24 @@ import gradio as gr
 import numpy as np
 import soundfile as sf
 
-from . import analytics, events, feature_flags, result_ui, workspace
-from .core import LABELS, PASSAGE_SECONDS, SEARCH_METHODS, SHORT_PASSAGE_SECONDS
+from . import analytics, events, feature_flags, relevance, result_ui, workspace
+from .core import (
+    LABELS,
+    PASSAGE_SECONDS,
+    SEARCH_METHODS,
+    SHORT_PASSAGE_SECONDS,
+    evidence_score,
+    passes_cutoff,
+)
 from .demo import DEMO_TITLE, example_queries
 from .engine import Engine
 from .evaluation import run_saved_evaluation, validate_cases
 from .import_ui import preview_links, source_panel
 from .library_ui import source_cards
-from .media import video_clip
+from .media import cached_clip
+from .profiling import current, measure, profiled
 from .question_ui import buttons, suggestions, updates
-from .recommendations import related, schedule
+from .recommendations import followups_by_hit, schedule
 from .ui_assets import CSS, JS, timeline_html, transcript_html
 
 ENGINE = Engine()
@@ -47,7 +55,7 @@ def friendly(exc):
 
 def choices():
     recordings = ENGINE.store.list()
-    titles = [r["title"] for r in recordings]
+    titles = [workspace.display_title(r["title"]) for r in recordings]
     return [
         (title if titles.count(title) == 1 else f"{title} · {r['id'][:8]}", r["id"])
         for r, title in zip(recordings, titles)
@@ -251,7 +259,9 @@ def chapter_merge(rid, cid):
 
 
 def audio_clip(recording_id, start, end):
-    recording = ENGINE.store.get(recording_id)
+    trace = current.get()
+    index = trace.indexes.get(recording_id) if trace else None
+    recording = index["recording"] if index else ENGINE.store.get(recording_id)
     with sf.SoundFile(recording["wav"]) as audio:
         a, b = round(start * 16000), round(end * 16000)
         audio.seek(a)
@@ -276,6 +286,7 @@ def optional_cutoff(value):
     raise InvalidCutoff("Use a finite number or leave the cutoff blank.")
 
 
+@profiled
 def search(
     query,
     scope,
@@ -291,6 +302,8 @@ def search(
     history=None,
     query_source="manual",
     clicked=None,
+    strong_only=False,
+    calibration=None,
     progress=gr.Progress(),
 ):
     try:
@@ -345,6 +358,8 @@ def search(
             timing=timing,
             cutoff=optional_cutoff(cutoff) if mode == "Spoken content" else None,
         )
+        for hit in hits:
+            hit["title"] = workspace.display_title(hit["title"])
         rows = [
             [
                 i + 1,
@@ -380,13 +395,27 @@ def search(
             effective_ranking_method=method if mode != "Sounds" else "Sound",
             resolution_source=source,
         )
+        rejected = False
+        note = ""
+        trace = current.get()
+        if strong_only and mode == "Spoken content" and optional_cutoff(cutoff) is None:
+            value = relevance.threshold(calibration, trace.indexes, passage_seconds, method)
+            if value is None:
+                note = " · No matching calibration. Showing baseline results."
+            else:
+                rejected = not passes_cutoff(
+                    evidence_score(hits[0] if hits else None, method), value
+                )
+                context["strong_match"] = not rejected
         for rank, p in enumerate(hits, 1):
             uid = str(uuid.uuid4())
             p["result_id"] = uid
             p["context"] = dict(
                 context, result_id=uid, result_rank=rank, recording_id=p["recording_id"]
             )
-            p["playable"] = bool(ENGINE.store.get(p["recording_id"])["media"])
+            index = current.get().indexes.get(p["recording_id"])
+            recording = index["recording"] if index else ENGINE.store.get(p["recording_id"])
+            p["playable"] = bool(recording["media"])
             p["interval"] = (
                 f"Match {timestamp(p['start'])}–{timestamp(p['end'])}"
                 if p["start"] is not None
@@ -398,16 +427,13 @@ def search(
                 else " · Playback unavailable"
             )
             p["excerpt"] = result_ui.highlight(workspace.excerpt(p["text"]), query)
+        nearest = hits if rejected else []
+        if rejected:
+            hits, rows, options = [], [], []
+            message += " Below the calibrated cutoff."
         selected = "0" if hits else None
-        previews = open_result(selected, hits)
-        events.record(
-            ENGINE.store,
-            "search_completed",
-            context,
-            result_count=len(hits),
-            latency_ms=1000 * (time.perf_counter() - started),
-            **{stage.lower() + "_ms": v * 1000 for stage, v in timing.items()},
-        )
+        with measure("clip"):
+            previews = open_result(selected, hits)
     except Exception as exc:
         events.record(ENGINE.store, "search_failed", context)
         if isinstance(exc, InvalidCutoff):
@@ -415,13 +441,29 @@ def search(
         raise gr.Error("Search failed. Check your source, input and model availability.") from exc
     history = history or []
     try:
-        followups = (
-            related(ENGINE, query, hits, history)
-            if hits and mode != "Sounds" and feature_flags.suggestions_enabled()
-            else []
-        )
+        with measure("followups"):
+            followups = (
+                followups_by_hit(ENGINE, query, hits, history)
+                if hits and mode != "Sounds" and feature_flags.suggestions_enabled()
+                else []
+            )
     except Exception:
         followups = []
+    total = time.perf_counter() - started
+    message += (
+        " " + ("Cold" if "model_init" in trace.times else "Warm") + f" · Callback {total:.3f}s."
+    )
+    if trace.times:
+        message += " " + " · ".join(f"{k} {v * 1000:.1f} ms" for k, v in trace.times.items())
+    events.record(
+        ENGINE.store,
+        "search_completed",
+        context,
+        result_count=len(hits),
+        latency_ms=1000 * total,
+        **current.get().fields(),
+        **{stage.lower() + "_ms": v * 1000 for stage, v in timing.items()},
+    )
     return (
         hits,
         rows,
@@ -429,8 +471,10 @@ def search(
         message,
         *previews,
         gr.update(visible=bool(hits)),
-        f"**{len(hits)} {'moment' if len(hits) == 1 else 'moments'} found** · {elapsed:.2f} seconds"
+        f"**{len(hits)} {'moment' if len(hits) == 1 else 'moments'} found** · {total:.2f} seconds{note}"
         if hits
+        else "**No strong match found** · Try a broader question or review the closest passages."
+        if rejected
         else (
             "No confident match. Try a broader query or adjust the cutoff in Developer mode."
             if "No confident match." in warnings
@@ -440,6 +484,18 @@ def search(
         followups,
         gr.update(visible=bool(followups)),
         *updates(followups, 3),
+        nearest,
+        gr.update(visible=bool(nearest)),
+        gr.update(
+            visible=bool(
+                rejected
+                and any(
+                    i["recording"].get("kind") in ("Podcast", "YouTube", "Direct media")
+                    or i["recording"].get("offset")
+                    for i in trace.indexes.values()
+                )
+            )
+        ),
     )
 
 
@@ -463,7 +519,10 @@ def prepare_result(result_id, hits):
         return *clip_preview(), "", None, "", "", None, 0, 0
     try:
         p = hits[int(result_id)]
-        index = ENGINE.store.load_index(p["recording_id"])
+        trace = current.get()
+        index = (
+            trace.indexes.get(p["recording_id"]) if trace else None
+        ) or ENGINE.store.load_index(p["recording_id"])
         recording = index["recording"]
         start, end = p["play_start"], p["play_end"]
         description = (
@@ -491,9 +550,7 @@ def prepare_result(result_id, hits):
         path = None
         if recording["video"]:
             try:
-                path = video_clip(
-                    recording["video"], recording["wav"], start, end, gr.utils.get_upload_folder()
-                )
+                path = cached_clip(recording, start, end, gr.utils.get_upload_folder())
             except (OSError, subprocess.SubprocessError, ValueError):
                 logging.warning("Could not render video for %s", p["recording_id"], exc_info=True)
                 description += "<p>Video processing failed. The audio clip is available below.</p>"
@@ -548,10 +605,14 @@ def play_section(rid, cid):
 def bookmarks_view():
     marks = ENGINE.store.bookmarks()
     return (
-        [[m["title"], m["start"], m["end"], m["note"]] for m in marks],
+        [[workspace.display_title(m["title"]), m["start"], m["end"], m["note"]] for m in marks],
         gr.update(
             choices=[
-                (f"{m['title']} · {m['start']:.1f}s · {m['note'][:40]}", m["id"]) for m in marks
+                (
+                    f"{workspace.display_title(m['title'])} · {m['start']:.1f}s · {m['note'][:40]}",
+                    m["id"],
+                )
+                for m in marks
             ],
             value=None,
         ),
@@ -585,7 +646,7 @@ def play_bookmark(mark_id):
         return (
             *clip_preview(
                 audio=audio_clip(m["recording_id"], m["start"], m["end"]),
-                description=f"<h3>{html.escape(m['title'])}</h3><p>{html.escape(m['note'])}</p>",
+                description=f"<h3>{html.escape(workspace.display_title(m['title']))}</h3><p>{html.escape(m['note'])}</p>",
             ),
             f'<span id="playback-offset" data-offset="{m["start"]}"></span>',
             output_file(index["recording"]["wav"]),
@@ -786,10 +847,14 @@ def build_demo():
         related_state = gr.State([])
         status = gr.Markdown(elem_id="notice")
         with gr.Row(elem_id="shell"):
-            add_source, nav, filter_sources, all_sources, listing = workspace.sidebar()
+            add_source, nav, filter_sources, all_sources, listing, rail_library = workspace.sidebar(
+                bool(recordings)
+            )
             with gr.Column(elem_id="canvas", min_width=0):
                 with gr.Row(elem_id="topbar"):
-                    gr.Button("Menu", elem_id="rail-toggle", size="sm", scale=0, min_width=72)
+                    gr.Button(
+                        "Toggle sidebar", elem_id="rail-toggle", size="sm", scale=0, min_width=36
+                    )
                     drop = gr.Button("Upload recording", elem_id="drop-shortcut")
                     location = gr.HTML(elem_id="location")
                     gr.Button("Theme", elem_id="theme-toggle", scale=0, min_width=74, size="sm")
@@ -798,7 +863,7 @@ def build_demo():
                         with gr.Row(elem_id="workbench"):
                             with gr.Column(elem_id="main-search", min_width=0):
                                 gr.HTML(
-                                    '<div class="intro"><h1>Find the Moment</h1><p>Search inside lectures, podcasts, and videos.</p></div>',
+                                    '<div class="intro"><h1>What would you like to find?</h1><p>Search anything you&#39;ve watched or listened to.</p></div>',
                                     padding=False,
                                 )
                                 with gr.Row(elem_id="query-box", equal_height=True):
@@ -819,7 +884,9 @@ def build_demo():
                                         min_width=104,
                                         elem_id="find-button",
                                     )
-                                with gr.Row(elem_id="scope-controls"):
+                                with gr.Row(
+                                    elem_id="scope-controls", visible=bool(recordings)
+                                ) as scope_controls:
                                     mode = gr.Radio(
                                         ["Spoken content", "Sounds", "Both"],
                                         value="Spoken content",
@@ -838,19 +905,22 @@ def build_demo():
                                             label="Search within",
                                             elem_id="scope",
                                         )
-                                with gr.Column(
-                                    visible=not recordings, elem_id="welcome"
-                                ) as welcome:
-                                    gr.HTML(
-                                        "<h2>Start with a recording</h2><p>Add a source to explore questions and jump to the moments that answer them.</p>"
+                                with gr.Row(visible=not recordings, elem_id="welcome") as welcome:
+                                    paste = gr.Button(
+                                        "Paste a link", elem_id="paste-shortcut", min_width=0
                                     )
-                                    with gr.Row():
-                                        paste = gr.Button("Paste a link", variant="primary")
-                                        upload_shortcut = gr.Button(
-                                            "Upload a recording", elem_id="upload-shortcut"
-                                        )
-                                        try_demo = gr.Button("Try a demo")
+                                    upload_shortcut = gr.Button(
+                                        "Upload a file", elem_id="upload-shortcut", min_width=0
+                                    )
+                                    try_demo = gr.Button(
+                                        "Try a demo", elem_id="demo-shortcut", min_width=0
+                                    )
                                 match_status = gr.Markdown(elem_id="found")
+                                rejected_hits = gr.State([])
+                                nearest_button = gr.Button(
+                                    "View nearest matches", visible=False, elem_id="show-nearest"
+                                )
+                                extend_button = gr.Button("Import a longer excerpt", visible=False)
                                 result_choice = gr.Dropdown(
                                     choices=[], label="Current moment", visible=False
                                 )
@@ -924,7 +994,7 @@ def build_demo():
                                 )
                                 offset = gr.HTML(elem_id="offset-data", padding=False)
                                 gr.HTML(
-                                    '<div class="transport"><button type="button" id="play-pause" aria-label="Play or pause">Play</button><button type="button" data-jump="-10" title="Back ten seconds">−10s</button><output id="elapsed">0:00</output><button type="button" data-jump="10" title="Forward ten seconds">+10s</button><select aria-label="Playback speed" id="rate"><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select>× <input type="range" aria-label="Volume" title="Volume" id="volume" min="0" max="1" step="0.05" value="1"></div>',
+                                    '<input id="clip-seek" type="range" aria-label="Seek audio" min="0" max="1" step="0.05" value="0"><div class="transport"><button type="button" id="play-pause" aria-label="Play or pause">Play</button><button type="button" data-jump="-10" title="Back ten seconds">−10s</button><output id="elapsed">0:00</output><button type="button" data-jump="10" title="Forward ten seconds">+10s</button><select aria-label="Playback speed" id="rate" title="Playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option selected value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option></select> <input type="range" aria-label="Volume" title="Volume" id="volume" min="0" max="1" step="0.05" value="1"></div>',
                                     padding=False,
                                 )
                                 timeline = gr.HTML(elem_id="timeline", padding=False)
@@ -952,9 +1022,6 @@ def build_demo():
                                         min_width=108,
                                     )
                                 synced = gr.HTML(elem_id="synced", padding=False)
-                    with gr.Tab("Add source", id="import", elem_id="page-import"):
-                        importer = source_panel(ENGINE, identity)
-                        generated = importer.generated
                     with gr.Tab("Settings", id="settings", elem_id="page-settings"):
                         gr.Markdown("## Settings")
                         developer = gr.Checkbox(
@@ -989,6 +1056,32 @@ def build_demo():
                                 value="Explanation",
                                 label="Playback boundaries",
                             )
+                        with gr.Accordion("Relevance filter · experimental", open=False):
+                            gr.Markdown(
+                                "Select one recording on Home. Fit cutoffs using reviewed positive and negative labels or the supplied excerpt labels. The filter applies to spoken content in this session. An explicit Developer cutoff takes priority."
+                            )
+                            fit_button = gr.Button("Calibrate for selected recording")
+                            calibration = gr.State(None)
+                            fit_status = gr.Markdown()
+                            strong_only = gr.Checkbox(
+                                label="Hide weak matches when calibrated", value=False
+                            )
+                        with gr.Accordion("Data management", open=False):
+                            gr.Markdown(
+                                "A backup includes saved media, transcripts, indexes, chapters, and bookmarks. Restore works only into an empty library. "
+                                "Colab disks and ordinary Space disks are temporary; keep a backup or configure durable storage."
+                            )
+                            refresh_button = gr.Button("Refresh library")
+                            backup_button = gr.Button("Create portable library backup")
+                            backup_file = gr.File(
+                                label="Download library backup", interactive=False
+                            )
+                            restore_file = gr.File(
+                                label="Upload a library backup ZIP",
+                                type="filepath",
+                                file_types=[".zip"],
+                            )
+                            restore_button = gr.Button("Restore into empty library")
                         with gr.Column(visible=False) as dev_settings:
                             gr.Markdown("### Speech ranking")
                             method = gr.Dropdown(
@@ -1043,11 +1136,21 @@ def build_demo():
                             )
                     with gr.Tab("Library", id="library", elem_id="page-library"):
                         gr.Markdown("## Library")
-                        browser = gr.Column()
-                        with gr.Accordion("Recording tools and chapters", open=False) as tools:
+                        with gr.Column(
+                            visible=not recordings, elem_id="library-empty"
+                        ) as library_empty:
+                            gr.HTML(
+                                '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M9 4v16m5-15 6 14"/></svg><h3>Your library is empty</h3><p>Add a recording to start exploring.</p>'
+                            )
+                            library_add = gr.Button("Add source", variant="primary")
+                        browser = gr.Column(visible=bool(recordings), elem_id="library-browser")
+                        with gr.Accordion(
+                            "Recording tools", open=False, visible=False, elem_id="source-tools"
+                        ) as tools:
                             with gr.Row():
-                                active = gr.Dropdown(choices=choices(), label="Saved recording")
-                                refresh_button = gr.Button("Refresh library")
+                                active = gr.Dropdown(
+                                    choices=choices(), label="Saved recording", visible=False
+                                )
                                 process_button = gr.Button("Reprocess recording")
                             stats = gr.Textbox(label="Source details", interactive=False)
                             chapter_table = gr.Dataframe(
@@ -1106,21 +1209,6 @@ def build_demo():
                                     label="Timestamped transcript", interactive=False
                                 )
                                 chapters_file = gr.File(label="Chapters JSON", interactive=False)
-                        with gr.Accordion("Back up or restore the recording library", open=False):
-                            gr.Markdown(
-                                "A backup includes saved media, transcripts, indexes, chapters, and bookmarks. Restore works only into an empty library. "
-                                "Colab disks and ordinary Space disks are temporary; keep a backup or configure durable storage."
-                            )
-                            backup_button = gr.Button("Create portable library backup")
-                            backup_file = gr.File(
-                                label="Download library backup", interactive=False
-                            )
-                            restore_file = gr.File(
-                                label="Upload a library backup ZIP",
-                                type="filepath",
-                                file_types=[".zip"],
-                            )
-                            restore_button = gr.Button("Restore into empty library")
                     with gr.Tab("Saved", id="bookmarks", elem_id="page-bookmarks"):
                         gr.Markdown("## Saved moments")
                         marks = gr.Dataframe(
@@ -1136,14 +1224,10 @@ def build_demo():
                     with gr.Tab("Insights", id="evaluation", elem_id="page-evaluation"):
                         gr.Markdown("## Insights")
 
-                        def library_summary():
-                            sources = ENGINE.store.list()
-                            indexed = sum(bool(row["active_index"]) for row in sources)
-                            saved = len(ENGINE.store.bookmarks())
-                            return f"Indexed recordings **{indexed} / {len(sources)}** · Saved moments **{saved}**"
-
-                        overview = gr.Markdown()
-                        nav["evaluation"].click(library_summary, outputs=overview)
+                        overview = gr.HTML(elem_id="insight-dashboard")
+                        nav["evaluation"].click(
+                            lambda: analytics.dashboard(ENGINE.store), outputs=overview
+                        )
                         insight_hint = gr.Markdown(
                             "Enable Developer mode in Settings for local analytics and evaluation.",
                             elem_id="insight-hint",
@@ -1244,6 +1328,9 @@ def build_demo():
                                     confirm_clear,
                                     status,
                                 )
+            with gr.Column(visible=False, elem_id="import-overlay") as overlay:
+                importer = source_panel(ENGINE, identity)
+                generated = importer.generated
         browse = [
             chapter_table,
             chapter_choice,
@@ -1285,6 +1372,25 @@ def build_demo():
         for player in [clip_video, clip]:
             player.play(lambda ctx: events.played(ENGINE.store, ctx), selected_context, queue=False)
 
+        def update_related(ctx, rows):
+            items = next(
+                (
+                    row.get("followups", [])
+                    for row in rows
+                    if ctx and row["result_id"] == ctx["result_id"]
+                ),
+                [],
+            )
+            return items, gr.update(visible=bool(items)), *updates(items, 3)
+
+        selected_context.change(
+            update_related,
+            [selected_context, hits],
+            [related_state, related_panel, *related_buttons],
+            show_progress="hidden",
+            trigger_mode="always_last",
+        )
+
         bookmark_recording.change(
             lambda rid, ctx: ctx if ctx and ctx["recording_id"] == rid else None,
             [bookmark_recording, selected_context],
@@ -1303,10 +1409,11 @@ def build_demo():
                 shared,
             )
 
-        refresh_button.click(refresh, [], [active, scope, *browse], **shared)
         demo.load(refresh, [], [active, scope, *browse], **shared)
 
-        active.input(view, [active], browse, **shared)
+        refresh_button.click(refresh, [], [active, scope, *browse], **shared).success(
+            lambda: gr.update(visible=False), outputs=tools
+        )
         refresh_suggestions(
             process_button.click(process_selected, [active, generated], [*browse, status], **shared)
         )
@@ -1335,6 +1442,39 @@ def build_demo():
         play_chapter.click(play_section, [active, chapter_choice], play_outputs, **shared).success(
             show_playback, outputs=[tabs, playback, selected_context]
         ).success(None, js="()=>window.ftmPlay()")
+
+        def calibrate(ids, seconds):
+            try:
+                settings, _ = relevance.fit(ENGINE, ids, seconds)
+            except ValueError as exc:
+                raise gr.Error(str(exc)) from None
+            available = [k for k, v in settings["thresholds"].items() if v is not None]
+            return (
+                settings,
+                f"Fit on {settings['count']} labels. Active cutoffs for {', '.join(available) or 'no methods'}. Small samples can hide useful results.",
+            )
+
+        fit_button.click(calibrate, [scope, passage_seconds], [calibration, fit_status], **shared)
+
+        def reveal(rows):
+            if not rows:
+                raise gr.Error("Run a calibrated search first.")
+            events.record(ENGINE.store, "nearest_revealed", rows[0]["context"])
+            return (
+                rows,
+                gr.update(choices=[(str(j + 1), str(j)) for j in range(len(rows))], value="0"),
+                *open_result("0", rows),
+                gr.update(visible=True),
+                "**Nearest matches** · These results fell below the cutoff.",
+                gr.update(visible=False),
+            )
+
+        nearest_button.click(
+            reveal,
+            rejected_hits,
+            [hits, result_choice, *result_outputs, playback, match_status, nearest_button],
+            **shared,
+        )
         search_inputs = [
             query,
             scope,
@@ -1361,14 +1501,33 @@ def build_demo():
             related_state,
             related_panel,
             *related_buttons,
+            rejected_hits,
+            nearest_button,
+            extend_button,
         ]
 
         workspace.discovery(
             ENGINE.store, listing, filter_sources, scope, tabs, recent, gallery, query
         )
-        import_outputs = [tabs, *importer.fields]
+        import_outputs = [overlay, *importer.fields]
+
+        def longer(ids):
+            recording = ENGINE.store.get(ids[0])
+            url = (
+                "https://www.youtube.com/watch?" + urlencode({"v": recording["video_id"]})
+                if recording.get("video_id")
+                else ""
+            )
+            if not url:
+                gr.Info(
+                    "Paste the original link and choose a longer range. Source URLs are not retained."
+                )
+            return importer.open("Paste URL", url)
+
+        extend_button.click(longer, scope, import_outputs)
         for button, kind in [
             (add_source, "Paste URL"),
+            (library_add, "Paste URL"),
             (paste, "Paste URL"),
             (upload_shortcut, "Upload file"),
             (drop, "Upload file"),
@@ -1388,6 +1547,9 @@ def build_demo():
                 [],
                 "",
                 gr.update(visible=True),
+                [],
+                gr.update(visible=False),
+                gr.update(visible=False),
             )
 
         clear_outputs = [
@@ -1399,6 +1561,9 @@ def build_demo():
             results,
             search_status,
             discovery,
+            rejected_hits,
+            nearest_button,
+            extend_button,
         ]
 
         for name, button in nav.items():
@@ -1412,7 +1577,7 @@ def build_demo():
                 button.click(
                     lambda key=name: gr.Tabs(selected=key), outputs=tabs, show_progress="hidden"
                 )
-        importer.close.click(lambda: gr.Tabs(selected="search"), outputs=tabs, queue=False)
+        importer.close.click(lambda: gr.update(visible=False), outputs=overlay, queue=False)
         nav["bookmarks"].click(bookmarks_view, outputs=[marks, mark_choice, marks_file])
         developer.change(
             lambda on: [*[gr.update(visible=on) for _ in range(3)], gr.update(visible=not on)],
@@ -1429,9 +1594,19 @@ def build_demo():
         def header(ids):
             options = dict((rid, title) for title, rid in choices())
             label = workspace.scope_label(options, ids)
-            return f'<div class="crumb">{html.escape(label)}</div>', gr.update(visible=not options)
+            return (
+                f'<div class="crumb">{html.escape(label)}</div>',
+                gr.update(visible=not options),
+                gr.update(visible=not options),
+                *[gr.update(visible=bool(options)) for _ in range(3)],
+            )
 
-        scope.change(header, scope, [location, welcome], show_progress="hidden")
+        scope.change(
+            header,
+            scope,
+            [location, welcome, library_empty, scope_controls, rail_library, browser],
+            show_progress="hidden",
+        )
         if demo_id:
             scope.change(
                 lambda ids: gr.update(visible=demo_id in (ids or [])), scope, example_panel
@@ -1441,7 +1616,7 @@ def build_demo():
 
         def finish(ids, seen):
             if not ids:
-                return [gr.skip()] * (len(browse) + 5)
+                return [gr.skip()] * (len(browse) + 7)
             options = choices()
             last = ids[-1]
             gr.Info("Ready to search")
@@ -1452,12 +1627,14 @@ def build_demo():
                 gr.Tabs(selected="search"),
                 "",
                 workspace.remember(seen, last),
+                gr.update(visible=False),
+                gr.update(visible=False),
             )
 
         importer.job.success(
             finish,
             [importer.imported, recent],
-            [active, scope, *browse, tabs, query, recent],
+            [active, scope, *browse, tabs, query, recent, overlay, tools],
             **shared,
         ).success(None, js="()=>window.ftmFocus()")
 
@@ -1478,7 +1655,7 @@ def build_demo():
                         ).success(None, js="()=>window.ftmFocus()")
 
         def submit(evt: gr.EventData, *values):
-            args = list(values[:-2])
+            args = list(values[:-4])
             text = args[0].strip()
             try:
                 source, item = workspace.suggestion_click(evt.target.elem_id, *values[-2:])
@@ -1501,7 +1678,13 @@ def build_demo():
                 raise gr.Error("Enter a question or paste a link.")
             if not args[1]:
                 raise gr.Error("Add a source or select a recording first.")
-            response = search(*args, query_source=source, clicked=clicked)
+            response = search(
+                *args,
+                query_source=source,
+                clicked=clicked,
+                strong_only=values[-4],
+                calibration=values[-3],
+            )
             out = dict(zip(search_outputs, response))
             out[discovery] = gr.update(visible=False)
             if item:
@@ -1516,7 +1699,7 @@ def build_demo():
         submission = gr.on(
             triggers,
             submit,
-            [*search_inputs, suggestion_state, related_state],
+            [*search_inputs, strong_only, calibration, suggestion_state, related_state],
             [*search_outputs, discovery, query, mode, *import_outputs],
             trigger_mode="once",
             show_progress="minimal",

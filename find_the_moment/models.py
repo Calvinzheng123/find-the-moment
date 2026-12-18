@@ -7,6 +7,7 @@ import re
 import numpy as np
 
 from .core import LABELS
+from .profiling import measure
 
 
 class MissingJSON(ValueError):
@@ -16,6 +17,7 @@ class MissingJSON(ValueError):
 class Models:
     def __init__(self):
         self.embedding = None
+        self.revision = None
         self.whisper = None
         self.ranker = None
         self.generator = None
@@ -23,23 +25,27 @@ class Models:
         self.label_vectors = None
 
     def encoder(self):
-        if self.embedding is None:
-            import torch
-            from sentence_transformers import SentenceTransformer
+        revision = os.getenv("FTM_EMBEDDING_REVISION") or None
+        if self.embedding is None or revision != self.revision:
+            with measure("model_init"):
+                import torch
+                from sentence_transformers import SentenceTransformer
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            dtype = (
-                torch.bfloat16
-                if device == "cuda" and torch.cuda.is_bf16_supported()
-                else torch.float32
-            )
-            self.embedding = SentenceTransformer(
-                "google/embeddinggemma-2",
-                revision=os.getenv("FTM_EMBEDDING_REVISION") or None,
-                device=device,
-                model_kwargs={"torch_dtype": dtype},
-                config_kwargs={"vision_config": None},
-            )
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                dtype = (
+                    torch.bfloat16
+                    if device == "cuda" and torch.cuda.is_bf16_supported()
+                    else torch.float32
+                )
+                self.embedding = SentenceTransformer(
+                    "google/embeddinggemma-2",
+                    revision=revision,
+                    device=device,
+                    model_kwargs={"torch_dtype": dtype},
+                    config_kwargs={"vision_config": None},
+                )
+                self.revision = revision
+                self.label_vectors = None
         return self.embedding
 
     def encode(self, items, prompt=None):
@@ -100,7 +106,9 @@ class Models:
             "An assignment, homework instructions, or submission deadline.",
             "A conclusion summarizing the main points or takeaways.",
         ]
-        if self.label_vectors is None:
+        if self.label_vectors is None or self.revision != (
+            os.getenv("FTM_EMBEDDING_REVISION") or None
+        ):
             self.label_vectors = self.encode(descriptions)
         vectors = self.encode(texts)
         scores = vectors @ self.label_vectors.T
@@ -121,11 +129,12 @@ class Models:
         if not passages:
             return np.array([])
         if self.ranker is None:
-            from sentence_transformers import CrossEncoder
+            with measure("model_init"):
+                from sentence_transformers import CrossEncoder
 
-            self.ranker = CrossEncoder(
-                "cross-encoder/ms-marco-MiniLM-L6-v2", device="cpu", max_length=512
-            )
+                self.ranker = CrossEncoder(
+                    "cross-encoder/ms-marco-MiniLM-L6-v2", device="cpu", max_length=512
+                )
         values = np.asarray(
             self.ranker.predict([(query, p["text"]) for p in passages], batch_size=8), dtype=float
         )

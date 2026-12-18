@@ -1,13 +1,26 @@
 """Offline checks for the media workspace and its rendering helpers."""
 
+import io
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import gradio as gr
+import soundfile as sf
+from PIL import Image
 
 from find_the_moment import workspace
-from find_the_moment.import_ui import preview_html, preview_row
-from find_the_moment.importer import origin
+from find_the_moment.artwork import artwork
+from find_the_moment.demo import CATALOG, CHIME_SECONDS
+from find_the_moment.import_ui import (
+    demo_label,
+    demo_questions,
+    preview_cover,
+    preview_html,
+    preview_row,
+)
+from find_the_moment.importer import origin, podcast
 from find_the_moment.library_ui import filtered
 from find_the_moment.question_ui import display
 from find_the_moment.result_ui import explanation, highlight, selected
@@ -22,6 +35,54 @@ class WorkspaceTests(unittest.TestCase):
         ):
             gr.Blocks(theme=workspace.theme(), analytics_enabled=True)
             initiated.assert_called_once()
+
+    def test_demo_cards_only_reveal_queries(self):
+        for name, sample in CATALOG.items():
+            guide = demo_questions(name)
+            for query, _ in sample["examples"]:
+                self.assertIn(query, guide)
+            for answer in sample.get("lines", []):
+                self.assertNotIn(answer, guide)
+            medium = (
+                workspace.duration_label(CHIME_SECONDS) if sample.get("sound") else "Transcript"
+            )
+            self.assertIn(medium, demo_label(name))
+
+    def test_podcast_itunes_cover(self):
+        xml = b'<rss xmlns:i="https://example.org/itunes"><channel><i:image href="/art.png"/><item><enclosure url="clip.mp3"/></item></channel></rss>'
+        meta = podcast(xml, "https://example.org/shows/feed.xml")
+        self.assertEqual(meta["thumbnail"], "https://example.org/art.png")
+
+    @patch("find_the_moment.import_ui.fetch")
+    def test_cover_is_resized_and_bounded(self, fetch):
+        data = io.BytesIO()
+        Image.new("RGB", (800, 800)).save(data, "PNG")
+        fetch.return_value = ({}, data.getvalue())
+        thumb, cover = preview_cover("cover", single=True)
+        fetch.assert_called_once_with("cover", 8_000_000)
+        self.assertEqual(thumb.size, (240, 240))
+        self.assertTrue(cover.startswith(b"\xff\xd8"))
+        preview_cover("cover", single=False)
+        self.assertEqual(fetch.call_args.args[1], 2_000_000)
+
+    def test_waveform_and_missing_artwork(self):
+        with tempfile.TemporaryDirectory() as folder:
+            row = dict(directory=folder, media=True, duration=1)
+            self.assertEqual(artwork(row), "")
+            sf.write(Path(folder) / "recording.wav", [0.0] * 8000 + [0.6] * 8000, 16000)
+            wave = artwork(row)
+            self.assertIn('class="wave"', wave)
+            self.assertIn("v54", wave)
+            self.assertIn("v2M", wave)
+            self.assertEqual(artwork(dict(row, media=False)), "")
+
+    @patch("find_the_moment.artwork.subprocess.run")
+    def test_video_frame_falls_back_to_waveform(self, run):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "source.video").touch()
+            sf.write(Path(folder) / "recording.wav", [0.2] * 1600, 16000)
+            run.side_effect = FileNotFoundError
+            self.assertIn('class="wave"', artwork(dict(directory=folder, media=True, duration=0.1)))
 
     def test_route_links_only_to_preview(self):
         self.assertTrue(workspace.is_link("  HTTPS://example.org/feed "))
