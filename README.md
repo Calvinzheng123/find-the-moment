@@ -22,7 +22,7 @@ The current implementation uses CUDA for embeddings when available. Transcriptio
 
 ## Explore the library
 
-On [Home](docs/workspace.md), open **Add source → Try a demo**. Inspect the supplied questions and evidence without loading models. Click **Import and explore**. Home selects the indexed source automatically. Search becomes available when indexing finishes. Accept a generated question or type one of these queries.
+On [Home](docs/workspace.md), open **Add source → Try a demo**. Choose a demo card to preview its sample questions. The four transcript demos and the 18-second sound demo are original CC0 samples. Click **Import and explore**. Home selects the indexed source automatically. Search becomes available when indexing finishes. Accept a generated question or type one of these queries.
 
 | Original sample | Try this | Evidence to check |
 | --- | --- | --- |
@@ -36,9 +36,11 @@ The first four are original untimed transcripts. The last is synthesized locally
 
 For your own sources, use **Add source** in the sidebar. Paste up to ten public links, one per line. **Preview links** shows available metadata. Preview a single RSS feed to choose an episode or a supported YouTube video to select an available caption track. Direct media, local uploads and UTF-8 TXT, VTT and SRT files are supported. Set optional media bounds before import. **Cancel remaining** can leave the active item running. Retry failed imports using the same input. Existing indexes are reused.
 
-Use the source cards to filter, rename, select several sources or regenerate questions. On **Home**, generated and related questions run ordinary searches. Enable **Settings → Developer mode** to open diagnostics in **Insights**. This separates labeled tests, recommendation checks, local interactions and timings. You can export or clear local events there. See the [architecture](docs/architecture.md), [recommendation walkthrough](docs/recommendations.md), [event definitions](docs/event_tracking.md), [experiment design](docs/experimentation.md) and [phase review](docs/implementation_plan.md).
+In **Library**, use the toolbar to find recordings. Check the cards you want to include and choose **Search selected**. Open **More actions** on a card for transcripts, chapter tools, export, rename or removal. Backup and restore are under **Settings → Data management**. On **Home**, generated and related questions run ordinary searches. Enable **Settings → Developer mode** to open diagnostics in **Insights**. This separates labeled tests, recommendation checks, local interactions and timings. You can export or clear local events there. See the [architecture](docs/architecture.md), [recommendation walkthrough](docs/recommendations.md), [event definitions](docs/event_tracking.md), [experiment design](docs/experimentation.md) and [phase review](docs/implementation_plan.md).
 
 For local controls, leave CONFIDENCE_SUGGESTIONS_FLAG_NAME blank and set FTM_SHOW_SUGGESTIONS to true or false. Set FTM_GENERATE_QUESTIONS=0 to use extractive questions only. Generated suggestions reuse cached Qwen weights. Indexing and search still need their respective models. For offline operation set FTM_EMBEDDING_REVISION to a complete locally cached revision of the embedding model and use HF_HUB_OFFLINE=1. Keep the same model revision across indexing and querying.
+
+**Insights** shows local conversion rates, recommendation diagnostics and cold and warm search timings. To try weak-match rejection, select one recording, open **Settings → Relevance filter · experimental**, calibrate, and enable **Hide weak matches when calibrated**. Leave the Developer cutoff blank. See the [search review](docs/search-review.md) for labeled examples, limitations, cache behavior and replay commands.
 
 ### Try a public podcast
 

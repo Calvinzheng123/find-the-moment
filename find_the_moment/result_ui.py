@@ -5,6 +5,7 @@ from html import escape
 
 import gradio as gr
 
+from .core import tokens
 from .events import record
 
 
@@ -38,13 +39,25 @@ def explanation(item):
     return text
 
 
+def passage_title(item):
+    if item["mode"] == "Sound":
+        return "Sound match"
+    text = " ".join(item["text"].split())
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text) if len(s.split()) >= 4]
+    terms = set(tokens(" ".join(re.findall(r"<mark>(.*?)</mark>", item["excerpt"]))))
+    best = max(sentences or [text], key=lambda s: len(terms & set(tokens(s))))
+    if not best:
+        return item.get("section_type") or item["title"]
+    return best if len(best) <= 76 else best[:76].rsplit(" ", 1)[0] + "…"
+
+
 def cards(store, hits, open_result, result_outputs, choice, playback, status, shared):
     @gr.render(concurrency_limit=1, concurrency_id="workspace-render", inputs=hits)
     def show(rows):
         for i, item in enumerate(rows):
             key = item["result_id"]
             with gr.Column(elem_classes=["result-card"], elem_id="hit-" + key, key=key):
-                heading = item.get("chapter_title") or item.get("section_type") or item["title"]
+                heading = passage_title(item)
                 gr.HTML(
                     f'<div class="result-title"><span>{i + 1:02}</span><h3>{escape(heading)}</h3></div><small>{escape(item["title"])} · {escape(item["interval"])}</small><p>{item["excerpt"]}</p>',
                     padding=False,
@@ -80,25 +93,25 @@ def cards(store, hits, open_result, result_outputs, choice, playback, status, sh
                     gr.Button("Bookmark", size="sm", visible=item["playable"]).click(
                         save, hits, status
                     )
-                with gr.Accordion("Why this result?", open=False):
+                with gr.Accordion("Why this result? · Feedback", open=False):
                     gr.Markdown(explanation(item))
-                with gr.Row(elem_classes="feedback"):
-                    for label, code in [
-                        ("Relevant", "relevant"),
-                        ("Irrelevant", "irrelevant"),
-                        ("Right content, wrong time", "incorrect_timestamp"),
-                    ]:
+                    with gr.Row(elem_classes="feedback"):
+                        for label, code in [
+                            ("Relevant", "relevant"),
+                            ("Irrelevant", "irrelevant"),
+                            ("Right content, wrong time", "incorrect_timestamp"),
+                        ]:
 
-                        def feedback(current, uid=key, value=code):
-                            _, row = selected(current, uid)
-                            ok = record(
-                                store, "relevance_feedback", row["context"], feedback_type=value
-                            )
-                            gr.Info("Feedback saved" if ok else "Feedback unavailable")
-                            return ""
+                            def feedback(current, uid=key, value=code):
+                                _, row = selected(current, uid)
+                                ok = record(
+                                    store, "relevance_feedback", row["context"], feedback_type=value
+                                )
+                                gr.Info("Feedback saved" if ok else "Feedback unavailable")
+                                return ""
 
-                        gr.Button(
-                            label,
-                            size="sm",
-                            visible=code != "incorrect_timestamp" or item["start"] is not None,
-                        ).click(feedback, hits, status)
+                            gr.Button(
+                                label,
+                                size="sm",
+                                visible=code != "incorrect_timestamp" or item["start"] is not None,
+                            ).click(feedback, hits, status)

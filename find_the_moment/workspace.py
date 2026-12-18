@@ -6,6 +6,8 @@ from html import escape
 
 import gradio as gr
 
+from .artwork import artwork
+
 
 def theme():
     # Gradio 5 compares the first font with built-in Font objects during startup.
@@ -36,6 +38,18 @@ def remember(recent, rid):
     return {rid: datetime.now().strftime("%H:%M"), **{k: v for k, v in recent.items() if k != rid}}
 
 
+def display_title(title):
+    return (
+        re.sub(
+            r"\.(mp4|m4a|webm|wav|flac|mp3|mov|ogg|mkv|aac|opus|avi|vtt|srt|txt)$",
+            "",
+            title,
+            flags=re.I,
+        )
+        or title
+    )
+
+
 def duration_label(seconds):
     if not seconds:
         return "Untimed"
@@ -44,8 +58,8 @@ def duration_label(seconds):
 
 
 def source_info(row, accessed=None, bookmarks=None):
-    """Original type artwork. The motif does not represent measured audio."""
-    title = escape(row["title"])
+    """Show real media previews when available, with type icons as a fallback."""
+    title = escape(display_title(row["title"]))
     kind = escape(row.get("kind") or "Recording")
     tone = "text" if not row["media"] else "podcast" if kind == "Podcast" else "media"
     path = {
@@ -53,7 +67,13 @@ def source_info(row, accessed=None, bookmarks=None):
         "podcast": "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3",
         "media": "M3 10v4 M7 6v12 M11 3v18 M15 7v10 M19 5v14 M23 10v4",
     }[tone]
-    info = [kind, duration_label(row["duration"])]
+    art = artwork(row) or f'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="{path}"/></svg>'
+    badge = (
+        f'<span class="duration">{duration_label(row["duration"])}</span>'
+        if row["duration"]
+        else ""
+    )
+    info = [kind]
     if row.get("creator"):
         info.insert(0, escape(row["creator"]))
     if bookmarks is not None:
@@ -63,7 +83,7 @@ def source_info(row, accessed=None, bookmarks=None):
     if accessed:
         info.append("Opened " + escape(accessed))
     ready = '<span class="ready">Ready</span>' if row["active_index"] else "Needs indexing"
-    return f"""<div class="source-info"><div class="art {tone}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="{path}"/></svg></div>
+    return f"""<div class="source-info"><div class="art {tone}">{art}{badge}</div>
     <div><h3>{title}</h3><small>{" · ".join(info)} · {ready}</small></div></div>"""
 
 
@@ -83,7 +103,7 @@ def scope_label(options, ids):
     return f"{len(ids)} recordings selected"
 
 
-def sidebar():
+def sidebar(populated):
     with gr.Column(elem_id="rail", min_width=0):
         gr.HTML(
             '<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 13v6M10 7v18M16 3v26M22 10v12M28 13v6"/></svg>Find the Moment</div>'
@@ -99,13 +119,19 @@ def sidebar():
                 ("settings", "Settings"),
             ]
         }
-        gr.HTML('<div class="eyebrow">Recordings</div>')
-        term = gr.Textbox(
-            show_label=False, placeholder="Find a recording", container=False, elem_id="rail-filter"
-        )
-        all_sources = gr.Button("All recordings", elem_id="all-sources", elem_classes="nav-link")
-        listing = gr.Column(elem_id="rail-list")
-    return add, nav, term, all_sources, listing
+        with gr.Column(visible=populated, elem_id="rail-library") as rail_library:
+            gr.HTML('<div class="eyebrow">Recordings</div>')
+            term = gr.Textbox(
+                show_label=False,
+                placeholder="Find a recording",
+                container=False,
+                elem_id="rail-filter",
+            )
+            all_sources = gr.Button(
+                "All recordings", elem_id="all-sources", elem_classes="nav-link"
+            )
+            listing = gr.Column(elem_id="rail-list")
+    return add, nav, term, all_sources, listing, rail_library
 
 
 def discovery(store, listing, term, scope, tabs, recent, gallery, query):
@@ -126,7 +152,7 @@ def discovery(store, listing, term, scope, tabs, recent, gallery, query):
             show_progress="hidden",
         )
         def sources(value, ids, seen):
-            rows = [r for r in store.list() if value.casefold() in r["title"].casefold()]
+            rows = [r for r in store.list() if (value or "").casefold() in r["title"].casefold()]
             order = list(seen)
             rows.sort(key=lambda r: order.index(r["id"]) if r["id"] in order else len(order))
             if not rows:
@@ -136,7 +162,10 @@ def discovery(store, listing, term, scope, tabs, recent, gallery, query):
                 classes = ["rail-source", "indexed" if r["active_index"] else "waiting"]
                 if ids == [rid]:
                     classes.append("chosen")
-                select(gr.Button(r["title"], key="rail" + rid, elem_classes=classes), rid)
+                select(
+                    gr.Button(display_title(r["title"]), key="rail" + rid, elem_classes=classes),
+                    rid,
+                )
 
     with gallery:
 
@@ -166,5 +195,9 @@ def discovery(store, listing, term, scope, tabs, recent, gallery, query):
                         with gr.Column(elem_classes="tile", min_width=0, key="tile" + rid):
                             gr.HTML(source_info(row, seen.get(rid)))
                             select(
-                                gr.Button("Explore " + row["title"], elem_classes="tile-link"), rid
+                                gr.Button(
+                                    "Explore " + display_title(row["title"]),
+                                    elem_classes="tile-link",
+                                ),
+                                rid,
                             )

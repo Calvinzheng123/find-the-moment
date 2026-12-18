@@ -1,12 +1,40 @@
 """Gradio question controls shared by suggestions and related search."""
 
-from itertools import zip_longest
-
 import gradio as gr
 
 from .events import impressions
 from .feature_flags import suggestions_enabled
 from .recommendations import cached, pending, schedule
+from .workspace import display_title
+
+
+def home_questions(groups, limit=5):
+    # Prefer the least represented source; use MMR within that tier.
+    selected = []
+    counts = {rid: 0 for rid in groups}
+    pool = [dict(q, recording_id=rid) for rid, items in groups.items() for q in items]
+    while pool and len(selected) < limit:
+        fewest = min(counts[q["recording_id"]] for q in pool)
+        tier = [q for q in pool if counts[q["recording_id"]] == fewest]
+
+        def utility(q):
+            redundancy = max(
+                (sum(a * b for a, b in zip(q["vector"], other["vector"])) for other in selected),
+                default=0,
+            )
+            return 0.7 * q["score"] - 0.3 * max(0, redundancy)
+
+        winner = max(tier, key=utility)
+        pool.remove(winner)
+        if any(
+            q["question"].casefold() == winner["question"].casefold()
+            or sum(a * b for a, b in zip(winner["vector"], q["vector"])) > 0.95
+            for q in selected
+        ):
+            continue
+        counts[winner["recording_id"]] += 1
+        selected.append(winner)
+    return selected
 
 
 def buttons(count, prefix="suggested"):
@@ -24,7 +52,8 @@ def display(item):
         "comparison": "Compare",
         "conclusion": "Key takeaway",
     }.get(item.get("category"))
-    return (category + "   ·   " if category else "") + item["question"]
+    title = display_title(item.get("source_title", ""))
+    return "   ·   ".join(v for v in (title, category, item["question"]) if v)
 
 
 def updates(items, count):
@@ -53,8 +82,12 @@ def suggestions(engine, scope, identity):
             if not ids or not suggestions_enabled():
                 return [], "", gr.update(active=False), gr.update(visible=False), *updates([], 5)
             busy = pending(engine, ids)
-            groups = [cached(engine.store, rid).get("questions", []) for rid in ids]
-            items = [q for row in zip_longest(*groups) for q in row if q][:5]
+            titles = {row["id"]: row["title"] for row in engine.store.list()}
+            groups = {rid: cached(engine.store, rid).get("questions", []) for rid in ids}
+            items = [
+                dict(q, source_title=titles.get(q["recording_id"], ""))
+                for q in home_questions(groups)
+            ]
             message = (
                 "### Explore this recording"
                 if len(ids) == 1 and items

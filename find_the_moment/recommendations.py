@@ -11,9 +11,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .core import chapter_for, retrieve, tokens
+from .core import PASSAGE_SECONDS, chapter_for, retrieve, tokens
 from .engine import LOCK
 from .models import MissingJSON
+from .profiling import current, measure
 
 CATEGORIES = (
     "definition",
@@ -411,18 +412,23 @@ def generate(index, models, *, strategy="focused", trace=None):
     return dict(
         questions=selected,
         rejected=dict(rejected),
+        embedding_revision=os.getenv("FTM_EMBEDDING_REVISION", ""),
         accepted=len(pool),
         chapters=len(index["chapters"]),
         version=VERSION,
     )
 
 
+@measure("sqlite")
 def cached(store, rid):
     with store.connect() as db:
         row = db.execute(
             "SELECT payload FROM recommendations WHERE recording_id=?", (rid,)
         ).fetchone()
     data = json.loads(row[0]) if row else {}
+    revision = os.getenv("FTM_EMBEDDING_REVISION", "")
+    if data.get("embedding_revision", revision) != revision:
+        return {}
     return data if data.get("version") == VERSION else {}
 
 
@@ -431,6 +437,14 @@ def rebuild(engine, rid):
     if not index:
         return
     generation = index["recording"]["active_index"]
+    if (
+        index.get("embedding_revision", "") != os.getenv("FTM_EMBEDDING_REVISION", "")
+        and "embedding_revision" in index
+    ):
+        with LOCK:
+            index["passages"], index["vectors"] = engine.speech_passages(
+                index, PASSAGE_SECONDS, lambda *args, **kwargs: None
+            )
     result = generate(index, engine.models)
     with engine.store.connect() as db:
         db.execute(
@@ -476,33 +490,66 @@ def schedule(engine, rid):
         return "Suggestions unavailable. Search is ready."
 
 
-def related(engine, query, hits, history):
-    """A short session exclusion list and passage-aware reranking over cached questions."""
+def related(engine, query, hits, history, *, questions=None):
+    """Gate on passage evidence, then score and diversify the survivors."""
+    if not hits or hits[0].get("mode") == "Sound":
+        return []
+    hit = hits[0]
+    rid = hit["recording_id"]
+    if questions is None:
+        questions = cached(engine.store, rid).get("questions", [])
     recent = {s.strip().casefold() for s in [*history, query]}
+    anchor = set(tokens(query)) & set(tokens(hit["text"]))
     pool = []
-    for rid in dict.fromkeys(p["recording_id"] for p in hits):
-        for item in cached(engine.store, rid).get("questions", []):
-            if item["question"].strip().casefold() in recent:
-                continue
-            same = [h for h in hits if h["recording_id"] == rid]
-            match = max(
-                (
-                    1 / (i + 1)
-                    for i, h in enumerate(same)
-                    if item["evidence"] in h["text"]
-                    or (item["chapter"] is not None and item["chapter"] == h.get("chapter_id"))
-                ),
-                default=0,
-            )
-            pool.append(dict(item, affinity=match))
+    for item in questions:
+        if item["question"].strip().casefold() in recent or not item.get("evidence"):
+            continue
+        direct = item["evidence"] in hit["text"]
+        if not direct and not (
+            anchor & set(tokens(item["evidence"])) & set(tokens(item["question"]))
+        ):
+            continue
+        pool.append(dict(item, source_title=hit.get("title", ""), direct=direct))
     if not pool:
         return []
-    with LOCK:
-        vector = normalize([engine.models.encode(query, "SearchQuery")])[0]
-    for item in pool:
-        sim = float(np.clip(vector @ item["vector"], 0, 1))
-        item["score"] = 0.55 * sim + 0.25 * item["score"] + 0.2 * item["affinity"]
+    trace = current.get()
+    v = trace.query_vector if trace else None
+    if v is None:
+        with LOCK, measure("query_embedding"):
+            v = engine.models.encode(query, "SearchQuery")
+        if trace:
+            trace.query_vector = v
+    q = normalize([v])[0]
+    index = trace.indexes.get(rid) if trace else None
+    passage = None
+    if index:
+        for i, p in enumerate(index["passages"]):
+            if hit["text"] == p["text"] or hit["text"] in p["text"]:
+                passage = index["vectors"][i]
+                break
     distinct = {}
-    for item in sorted(pool, key=lambda c: -c["score"]):
-        distinct.setdefault(item["question"].casefold(), item)
+    for item in pool:
+        query_sim = float(np.clip(q @ item["vector"], 0, 1))
+        passage_sim = (
+            float(np.clip(passage @ item["vector"], 0, 1))
+            if passage is not None
+            else float(item["direct"])
+        )
+        item["score"] = (query_sim + passage_sim + item["score"] + float(item["direct"])) / 4
+        key = item["question"].casefold()
+        if key not in distinct or item["score"] > distinct[key]["score"]:
+            distinct[key] = item
     return mmr(list(distinct.values()), 3, weight=float(os.getenv("FTM_MMR_WEIGHT", ".7")))
+
+
+def followups_by_hit(engine, query, hits, history):
+    sources = {}
+    for hit in hits:
+        if hit["mode"] == "Sound":
+            continue
+        rid = hit["recording_id"]
+        if rid not in sources:
+            sources[rid] = cached(engine.store, rid).get("questions", [])
+        items = related(engine, query, [hit], history, questions=sources[rid])
+        hit["followups"] = [{k: v for k, v in q.items() if k != "vector"} for q in items]
+    return hits[0].get("followups", []) if hits else []

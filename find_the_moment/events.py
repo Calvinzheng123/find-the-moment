@@ -6,8 +6,14 @@ import os
 import uuid
 from datetime import UTC, datetime
 
-FIELDS = set(
-    "session_id pseudonymous_user_id search_id recording_id result_id result_rank requested_ranking_method effective_ranking_method confidence_variant resolution_source query_source latency_ms result_count feedback_type suggestion_id impression_id scope retrieval_ms reranking_ms traffic_type".split()
+from .profiling import STAGES
+
+FIELDS = (
+    {key + "_ms" for key in STAGES}
+    | {"temperature", "query_cache_hit", "clip_cache_hit", "strong_match"}
+    | set(
+        "session_id pseudonymous_user_id search_id recording_id result_id result_rank requested_ranking_method effective_ranking_method confidence_variant resolution_source query_source latency_ms result_count feedback_type suggestion_id impression_id scope retrieval_ms reranking_ms traffic_type".split()
+    )
 )
 
 
@@ -68,7 +74,7 @@ def impressions(store, items, previous, identity, scope):
         return [(q["recording_id"], q["question"]) for q in rows]
 
     if signature(items) == signature(previous):
-        return previous
+        return [dict(q, impression_id=p.get("impression_id")) for q, p in zip(items, previous)]
     if not items:
         return []
     key = str(uuid.uuid4())

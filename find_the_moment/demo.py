@@ -62,6 +62,7 @@ def main():
 if __name__ == "__main__":
     main()
 
+CHIME_SECONDS = 18
 CATALOG = {
     d["title"]: d for d in json.loads((Path(__file__).parent / "data" / "demos.json").read_text())
 }
@@ -78,7 +79,7 @@ def make_sample(folder, name):
     import soundfile as sf
 
     path = Path(folder) / (name + ".wav")
-    samples = np.zeros(18 * 16000)
+    samples = np.zeros(CHIME_SECONDS * 16000)
     t = np.arange(16000) / 16000
     for second, hz in [(6, 523), (7, 784)]:
         samples[second * 16000 : (second + 1) * 16000] = (

@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import soundfile as sf
@@ -17,6 +19,8 @@ from yt_dlp.networking.common import Response
 from .remote import fetch, public_url
 
 SR = 16000
+_clips = OrderedDict()
+_clips_lock = threading.Lock()
 # Exclude playlist demuxers that can open secondary files.
 INPUT_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,flac,ogg,aac,opus"
 MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS", "3600"))
@@ -304,3 +308,35 @@ def video_clip(video, wav, start, end, cache_dir):
         Path(path).unlink(missing_ok=True)
         raise
     return path
+
+
+# Keep only file references. Gradio owns deletion and can evict files at any time.
+def cached_clip(recording, start, end, cache_dir):
+    from .profiling import current
+
+    paths = (recording["video"], recording["wav"])
+    files = []
+    for path in paths:
+        stat = Path(path).stat()
+        files.append((path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+    key = (
+        recording["active_index"],
+        recording.get("title"),
+        tuple(files),
+        start,
+        end,
+        cache_dir,
+        os.getenv("FTM_EMBEDDING_REVISION"),
+    )
+    with _clips_lock:
+        path = _clips.get(key)
+        if path and Path(path).is_file():
+            _clips.move_to_end(key)
+            if current.get() is not None:
+                current.get().clip_hit = True
+            return path
+        path = video_clip(*paths, start, end, cache_dir)
+        _clips[key] = path
+        if len(_clips) > 32:
+            _clips.popitem(last=False)
+        return path

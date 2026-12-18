@@ -120,13 +120,16 @@ def podcast(data, url):
             durations.append(seconds if seconds and seconds > 0 else None)
     if not rows:
         raise ValueError("No RSS episodes with media found.")
+    cover = root.findtext("channel/image/url") or next(
+        (image.get("href") for image in root.findall("channel/{*}image") if image.get("href")), None
+    )
     return dict(
         title=clean(root.findtext("channel/title") or "Podcast"),
         kind="Podcast",
         creator=clean(root.findtext("channel/{*}author"))
         if root.findtext("channel/{*}author")
         else None,
-        thumbnail=root.findtext("channel/image/url"),
+        thumbnail=urljoin(url, cover) if cover else None,
         episodes=rows,
         durations=durations,
     )

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import gradio as gr
 from PIL import Image
 
-from .demo import CATALOG, make_sample, sample_guide
+from .demo import CATALOG, CHIME_SECONDS, make_sample
 from .events import record
 from .importer import MEDIA, TEXT, canonical, clock, import_one, origin, preview
 from .media import YoutubeUnavailable
@@ -67,6 +67,19 @@ def preview_html(rows):
     return "".join(blocks)
 
 
+def preview_cover(url, *, single):
+    # Standard podcast covers can be 3000px square. Keep batch requests smaller.
+    limit = 8_000_000 if single else 2_000_000
+    with Image.open(io.BytesIO(fetch(url, limit)[1])) as image:
+        if image.width * image.height > 9_000_000:
+            raise ValueError("Cover too large")
+        image.thumbnail((360, 240))
+        thumb = image.convert("RGB")
+    cover = io.BytesIO()
+    thumb.save(cover, format="JPEG", quality=84)
+    return thumb, cover.getvalue()
+
+
 def preview_links(engine, links, start, end):
     rows = []
     episodes = []
@@ -89,10 +102,9 @@ def preview_links(engine, links, start, end):
             rows.append(preview_row(engine.store, url, meta, start, end))
             if meta.get("thumbnail") and thumbnail is None:
                 try:
-                    image = Image.open(io.BytesIO(fetch(meta["thumbnail"], 2_000_000)[1]))
-                    if image.width * image.height <= 8_000_000:
-                        image.thumbnail((300, 180))
-                        thumbnail = image.convert("RGB")
+                    thumbnail, meta["cover"] = preview_cover(
+                        meta["thumbnail"], single=len(lines) == 1
+                    )
                 except Exception:
                     pass
         except YoutubeUnavailable as exc:
@@ -110,11 +122,22 @@ def preview_links(engine, links, start, end):
     )
 
 
+def demo_questions(name):
+    items = "".join(f"<li>{escape(question)}</li>" for question, _ in CATALOG[name]["examples"])
+    return f'<div class="demo-questions"><h3>Try searching for</h3><ul>{items}</ul></div>'
+
+
+def demo_label(name):
+    category, title = name.split(" · ", 1)
+    medium = duration_label(CHIME_SECONDS) if CATALOG[name].get("sound") else "Transcript"
+    return f"{title}\n{category} · {medium}"
+
+
 def source_panel(engine, identity):
     with gr.Column(elem_id="import-panel"):
         with gr.Row():
             gr.Markdown("## Add source")
-            close = gr.Button("Close", elem_id="close-preview", scale=0, min_width=76)
+            close = gr.Button("Close", elem_id="close-preview", scale=0, min_width=36)
         kind = gr.Radio(
             ["Paste URL", "Upload file", "Import transcript", "Try a demo"],
             value="Paste URL",
@@ -151,30 +174,44 @@ def source_panel(engine, identity):
             elem_id="media-upload", label="Audio or video", file_types=sorted(MEDIA), visible=False
         )
         transcript = gr.File(label="UTF-8 transcript", file_types=sorted(TEXT), visible=False)
-        with gr.Column(visible=False) as demo_panel:
-            demo = gr.Dropdown(list(CATALOG), value=next(iter(CATALOG)), label="Original sample")
-            guide = gr.Textbox(
-                value=sample_guide(next(iter(CATALOG))),
-                interactive=False,
-                label="Examples and supporting excerpt · choose Sounds for chimes",
+        with gr.Column(visible=False, elem_id="demos") as demo_panel:
+            first = next(iter(CATALOG))
+            demo = gr.Radio(
+                [(demo_label(name), name) for name in CATALOG],
+                value=first,
+                label="Choose a demo",
+                show_label=False,
+                container=False,
+                elem_id="demo-cards",
             )
-            demo.change(sample_guide, demo, guide)
-        kind.change(
-            lambda k: [
-                gr.update(visible=k == v)
-                for v in ["Paste URL", "Upload file", "Import transcript", "Try a demo"]
-            ],
-            kind,
-            [link_box, upload, transcript, demo_panel],
-            queue=False,
-        )
-        with gr.Accordion("Optional excerpt and chapter settings", open=False):
+            guide = gr.HTML(demo_questions(first))
+            demo.change(demo_questions, demo, guide, queue=False)
+            gr.HTML("<small>Original Find the Moment samples · CC0 1.0</small>")
+        with gr.Accordion("Optional excerpt and chapter settings", open=False) as extra:
             with gr.Row():
                 start = gr.Textbox(label="Start · seconds or mm:ss", placeholder="0:00")
                 end = gr.Textbox(label="End · blank for full length", placeholder="mm:ss")
             generated = gr.Checkbox(label="Generate chapter titles and summaries (slower)")
-        with gr.Row():
-            submit = gr.Button("Import and explore", variant="primary", elem_id="import-submit")
+        sections = [link_box, upload, transcript, demo_panel, extra]
+
+        def section_visibility(k):
+            return [
+                *[
+                    gr.update(visible=k == v)
+                    for v in ("Paste URL", "Upload file", "Import transcript", "Try a demo")
+                ],
+                gr.update(visible=k in ("Paste URL", "Upload file")),
+            ]
+
+        kind.input(section_visibility, kind, sections, queue=False)
+        with gr.Row(elem_id="import-actions"):
+            submit = gr.Button(
+                "Import and explore",
+                variant="primary",
+                elem_id="import-submit",
+                scale=0,
+                min_width=176,
+            )
             cancel = gr.Button("Cancel remaining", visible=False)
         report = gr.Textbox(label="Import status", interactive=False, visible=False)
         imported = gr.State([])
@@ -245,6 +282,7 @@ def source_panel(engine, identity):
                 with tempfile.TemporaryDirectory() as folder:
                     path = None
                     info = None
+                    cover = None
                     if kind == "Try a demo":
                         path = make_sample(folder, demo)
                     elif kind != "Paste URL":
@@ -253,6 +291,7 @@ def source_panel(engine, identity):
                             raise ValueError("Choose a file.")
                     else:
                         info = meta.get(canonical(link))
+                        cover = info.get("cover") if info else None
                         if info and info.get("episodes"):
                             if episode is None or len(jobs) != 1:
                                 raise ValueError("Choose a podcast episode.")
@@ -262,6 +301,8 @@ def source_panel(engine, identity):
                                 kind="Podcast",
                                 creator=info.get("creator") or info["title"],
                             )
+                    if kind in ("Try a demo", "Import transcript"):
+                        start = end = None
                     rid, status = import_one(
                         engine,
                         path,
@@ -273,6 +314,13 @@ def source_panel(engine, identity):
                         progress,
                         info,
                     )
+                    if cover:
+                        try:
+                            (Path(engine.store.get(rid)["directory"]) / "cover.jpg").write_bytes(
+                                cover
+                            )
+                        except OSError:
+                            logging.warning("Artwork could not be saved")
                     completed.append(rid)
                     record(engine.store, "source_import_completed", identity, recording_id=rid)
                     if status == "Ready" or not cached(engine.store, rid):
@@ -329,7 +377,7 @@ def source_panel(engine, identity):
 
     def open_source(source="Paste URL", text=""):
         return (
-            gr.Tabs(selected="import"),
+            gr.update(visible=True),
             source,
             text,
             "",
@@ -340,6 +388,7 @@ def source_panel(engine, identity):
             gr.update(value="", visible=False),
             "",
             "",
+            *section_visibility(source),
         )
 
     return SimpleNamespace(
@@ -348,7 +397,19 @@ def source_panel(engine, identity):
         imported=imported,
         close=close,
         open=open_source,
-        fields=[kind, links, details, metadata, episode, captions, thumbnail, report, start, end],
+        fields=[
+            kind,
+            links,
+            details,
+            metadata,
+            episode,
+            captions,
+            thumbnail,
+            report,
+            start,
+            end,
+            *sections,
+        ],
         preview=[details, metadata, episode, captions, thumbnail],
         links=links,
     )
